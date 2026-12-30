@@ -9,6 +9,7 @@ public final class ProbePolicyTest {
 
     private record Node(String owner, String id, boolean visible, Node... children)
             implements ProbePolicy.Node {
+        public String bounds() { return "[0,0,20,40]"; }
         public int childCount() { return children.length; }
         public Node childAt(int index) { return children[index]; }
     }
@@ -64,6 +65,39 @@ public final class ProbePolicyTest {
         expect(ProbePolicy.inspect(IG, new Node(IG, IG + ":id/reel", true), 1, cancelled),
                 true, false, IG + ":id/reel");
         stopsRequestingChildrenAfterCancellation();
-        System.out.println("9 probe policy cases passed.");
+        Node reels = new Node(IG, IG + ":id/clips_viewer_view_pager", true,
+                new Node(IG, null, true,
+                        new Node(IG, IG + ":id/clips_viewer_video_layout", true)),
+                new Node(IG, IG + ":id/clips_tab", true));
+        ProbePolicy.Result reelSample = ProbePolicy.inspect(IG, reels, 20, cancelled);
+        List<String> expectedRows = List.of("0 -1 clips_viewer_view_pager [0,0,20,40]",
+                "1 0 - [0,0,20,40]", "2 1 clips_viewer_video_layout [0,0,20,40]",
+                "3 0 clips_tab [0,0,20,40]");
+        if (!reelSample.rows().equals(expectedRows)) throw new AssertionError(reelSample.rows());
+        if (!reelSample.viewer().equals("Instagram Reels")) throw new AssertionError(reelSample.viewer());
+        Node feed = new Node(IG, IG + ":id/feed_tab", true,
+                new Node(IG, IG + ":id/clips_tab", true),
+                new Node(IG, IG + ":id/video_container", true),
+                new Node(YT, IG + ":id/clips_viewer_view_pager", true),
+                new Node(IG, IG + ":id/clips_viewer_video_layout", false));
+        ProbePolicy.Result feedSample = ProbePolicy.inspect(IG, feed, 20, cancelled);
+        if (!feedSample.viewer().isEmpty() || feedSample.rows().size() != 3) {
+            throw new AssertionError(feedSample.rows());
+        }
+        Node shorts = new Node(YT, YT + ":id/reel_recycler", true,
+                new Node(YT, YT + ":id/reel_player_page_container", true),
+                new Node(YT, YT + ":id/reel_time_bar", true));
+        if (!ProbePolicy.inspect(YT, shorts, 20, cancelled).viewer().equals("YouTube Shorts")) {
+            throw new AssertionError("Shorts viewer not recognized");
+        }
+        if (!ProbePolicy.inspect(YT, shorts, 2, cancelled).viewer().isEmpty()) {
+            throw new AssertionError("Truncated sample must not match");
+        }
+        Node watch = new Node(YT, YT + ":id/watch_panel", true,
+                new Node(YT, YT + ":id/watch_while_time_bar_view", true));
+        if (!ProbePolicy.inspect(YT, watch, 20, cancelled).viewer().isEmpty()) {
+            throw new AssertionError("Regular video must not match");
+        }
+        System.out.println("15 probe policy checks passed.");
     }
 }

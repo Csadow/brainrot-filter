@@ -26,7 +26,8 @@ public final class MainActivity extends Activity {
 
         TextView intro = new TextView(this);
         intro.setText("Brainrot Probe — diagnostics only\n\n"
-                + "Nothing is blocked. A timed sample reads visible resource IDs in the app you select. "
+                + "Nothing is blocked. A timed sample reads visible resource IDs, UI structure, and bounds "
+                + "in the app you select and reports experimental viewer matches. "
                 + "It does not read messages, post text, or screenshots. Results stay in memory until cleared, "
                 + "replaced, or the service stops. Nothing is uploaded.\n\n"
                 + "Start a sample, switch to the target screen within 12 seconds, wait for the timer, "

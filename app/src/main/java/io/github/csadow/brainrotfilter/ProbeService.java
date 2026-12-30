@@ -2,6 +2,7 @@ package io.github.csadow.brainrotfilter;
 
 import android.accessibilityservice.AccessibilityService;
 import android.content.Intent;
+import android.graphics.Rect;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
@@ -83,7 +84,7 @@ public final class ProbeService extends AccessibilityService {
 
     private String capture(String target, AtomicBoolean cancelled) {
         // Merely being enabled, or receiving accessibility events, does not trigger a read.
-        // Request unprefetched nodes and do not read text, descriptions, or locations.
+        // Request unprefetched nodes. Do not read text or content descriptions.
         if (cancelled.get()) return null;
         AccessibilityNodeInfo root = getRootInActiveWindow(0);
         ProbePolicy.Result result = ProbePolicy.inspect(target, wrap(root), NODE_BUDGET, cancelled);
@@ -91,8 +92,11 @@ public final class ProbeService extends AccessibilityService {
             return "No sample: the chosen app did not expose an active window. Try again.";
         } else {
             String title = "Sample: " + target + (result.truncated() ? " (truncated)" : "");
-            return title + "\n\n" + (result.ids().isEmpty()
-                    ? "No visible resource IDs found." : String.join("\n", result.ids()));
+            String match = result.truncated() ? "Inconclusive: truncated sample"
+                    : (result.viewer().isEmpty() ? "No viewer rule matched" : result.viewer());
+            return title + "\nViewer check: " + match + "\n\n"
+                    + "Row Parent Resource ID [left,top,right,bottom]\n"
+                    + String.join("\n", result.rows());
         }
     }
 
@@ -122,6 +126,11 @@ public final class ProbeService extends AccessibilityService {
                 return owner == null ? null : owner.toString();
             }
             public String id() { return node.getViewIdResourceName(); }
+            public String bounds() {
+                Rect frame = new Rect();
+                node.getBoundsInScreen(frame);
+                return "[" + frame.left + "," + frame.top + "," + frame.right + "," + frame.bottom + "]";
+            }
             public boolean visible() { return node.isVisibleToUser(); }
             public int childCount() { return node.getChildCount(); }
             public ProbePolicy.Node childAt(int index) { return wrap(node.getChild(index, 0)); }
