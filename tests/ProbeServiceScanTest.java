@@ -1,6 +1,10 @@
 package io.github.csadow.brainrotfilter;
 
 import android.accessibilityservice.AccessibilityService;
+import android.app.KeyguardManager;
+import android.content.Intent;
+import android.os.PowerManager;
+import android.provider.Settings;
 import android.os.Handler;
 import android.os.SystemClock;
 import android.view.accessibility.AccessibilityEvent;
@@ -23,8 +27,18 @@ public final class ProbeServiceScanTest {
         ProbeService service = new ProbeService();
         service.onServiceConnected();
         try {
+            if (args.length > 0 && "scope".equals(args[0])) {
+                watcherScope(service);
+                System.out.println("Foreground watcher scope checks passed.");
+                return;
+            }
             ProbeService.toggleBlocking();
-            expectLiveStatus("no target event yet");
+            expectLiveStatus("no target check yet");
+            if (args.length > 0 && "watch".equals(args[0])) {
+                silentViewerTransitions();
+                System.out.println("Foreground watcher checks passed.");
+                return;
+            }
             AccessibilityService.windows = List.of(FOCUSED);
             if (args.length == 0) {
                 checksBeforeFirstBack(service);
@@ -49,6 +63,128 @@ public final class ProbeServiceScanTest {
         } finally {
             service.onDestroy();
         }
+    }
+
+    private static void watcherScope(ProbeService service) throws InterruptedException {
+        AccessibilityService.windows = List.of(FOCUSED);
+        AccessibilityService.root = node("example.other", WINDOW, "outside", VIEWER);
+        noCallback(10_000, "no poll without opt-in");
+        ProbeService.toggleBlocking();
+        noCallback(2_499, "unidentified foreground uses slow cadence");
+        scanBy(SystemClock.now + 2_500, "inspect non-target root metadata only");
+        if (AccessibilityService.rootReads != 1 || AccessibilityService.windowReads != 1) {
+            throw new AssertionError("Idle poll should only read one root header and window list");
+        }
+        noCallback(2_499, "non-target foreground stays on slow cadence");
+        AccessibilityService.windows = List.of(FOCUSED, new AccessibilityWindowInfo(
+                8, AccessibilityWindowInfo.TYPE_INPUT_METHOD, false, false));
+        scanBy(SystemClock.now + 2_500, "keyboard obscures active window");
+        if (AccessibilityService.rootReads != 1) throw new AssertionError("Obscured window read root");
+
+        AccessibilityService.windows = List.of(FOCUSED);
+        AccessibilityService.root = VIEWER;
+        requireScanBy(SystemClock.now + 2_500, "watcher starts target work");
+        Runnable delayed = Handler.takeWorkerResult();
+        requireScanBy(SystemClock.now + 1_000, "in-flight scan timeout");
+        noCallback(30_000, "watcher does not queue while the worker result is held");
+        PowerManager.interactive = false;
+        service.broadcast(Intent.ACTION_SCREEN_OFF);
+        delayed.run();
+        backCount(0, "screen off invalidates in-flight scan");
+        noCallback(30_000, "no poll with screen off");
+        PowerManager.interactive = true;
+        KeyguardManager.locked = true;
+        service.broadcast(Intent.ACTION_SCREEN_ON);
+        noCallback(30_000, "no poll with keyguard showing");
+        KeyguardManager.locked = false;
+        service.broadcast(Intent.ACTION_USER_PRESENT);
+        scanBy(SystemClock.now + 2_500, "poll resumes on unlock without a window event");
+        backCount(1, "fresh unlocked viewer gets exactly one Back");
+
+        ProbeService.arm(YOUTUBE);
+        noCallback(11_999, "manual diagnostic cancels watch callbacks");
+        ProbeService.discard();
+        scanBy(SystemClock.now + 250, "resume after diagnostic cancellation");
+        ProbeService.togglePause();
+        SystemClock.now += 30_000;
+        while (Handler.runNextBefore(SystemClock.now)) {
+            // A delayed scan callback must notice that the pause started before it ran.
+        }
+        noCallback(299_999, "no work during active pause");
+        requireScanBy(SystemClock.now + 300_000, "pause boundary resumes checks");
+        scanBy(SystemClock.now + 250, "blocking resumes after pause");
+        backCount(1, "suspension and resumption do not release the viewer latch");
+
+        ProbeService.toggleBlocking();
+        noCallback(30_000, "opt-out cancels queued checks immediately");
+        ProbeService.toggleBlocking();
+        int window = 43;
+        AccessibilityService.windows = List.of(new AccessibilityWindowInfo(window,
+                AccessibilityWindowInfo.TYPE_APPLICATION, true, true));
+        AccessibilityService.root = node(YOUTUBE, window, "reel_recycler",
+                node(YOUTUBE, window, "reel_player_page_container"));
+        requireScanBy(SystemClock.now + 2_500, "new viewer read before permission revocation");
+        Runnable revoked = Handler.takeWorkerResult();
+        Settings.Secure.enabledServices = "example.other/.Service";
+        service.getContentResolver().dispatchChange();
+        noCallback(30_000, "permission revocation cancels queued callbacks immediately");
+        revoked.run();
+        backCount(1, "permission revocation invalidates even a confirmed in-flight read");
+        noCallback(30_000, "revoked result cannot restart polling");
+        if (ProbeService.blockingEnabled()) throw new AssertionError("Revoked service stayed armed");
+        service.onUnbind(null);
+        noCallback(30_000, "unbound service has no polling");
+    }
+
+    private static void noCallback(long duration, String reason) {
+        if (Handler.runNextBefore(SystemClock.now + duration)) throw new AssertionError(reason);
+    }
+
+    private static void silentViewerTransitions() throws InterruptedException {
+        AccessibilityService.windows = List.of(FOCUSED);
+        AccessibilityService.root = ORDINARY;
+        scanBy(SystemClock.now + 2_500, "discover target without a single accessibility event");
+        expectLiveStatus("last: ordinary");
+
+        AccessibilityService.root = VIEWER;
+        noCallback(1_099, "target watch uses the faster bounded cadence");
+        scanBy(SystemClock.now + 1_100, "silent same-window entry after ordinary content");
+        backCount(1, "watcher detects same-window viewer without event");
+        AccessibilityService.root = ORDINARY;
+        scanBy(SystemClock.now + 250, "one ordinary read after Back");
+        AccessibilityService.root = VIEWER;
+        long until = SystemClock.now + 6_000;
+        while (Handler.runNextBefore(until)) Handler.applyWorkerResult();
+        backCount(1, "one ordinary read then the same viewer source stays ambiguous");
+
+        AccessibilityService.root = ORDINARY;
+        scanBy(SystemClock.now + 1_100, "silent stable departure");
+        scanBy(SystemClock.now + 500, "second ordinary read rearms same source");
+        AccessibilityService.root = VIEWER;
+        scanBy(SystemClock.now + 1_100, "same viewer after stable departure");
+        backCount(2, "stable ordinary content rearms a silent entry");
+
+        int window = 42;
+        AccessibilityService.acceptBack = false;
+        AccessibilityService.windows = List.of(new AccessibilityWindowInfo(window,
+                AccessibilityWindowInfo.TYPE_APPLICATION, true, true));
+        AccessibilityService.root = node(ProbePolicy.INSTAGRAM, window, "clips_viewer_view_pager",
+                node(ProbePolicy.INSTAGRAM, window, "clips_viewer_video_layout"));
+        until = SystemClock.now + 10_000;
+        while (Handler.runNextBefore(until)) Handler.applyWorkerResult();
+        backCount(3, "watcher discovers silent package and window switch without repeating rejected Back");
+
+        int racedWindow = 44;
+        AccessibilityService.windows = List.of(new AccessibilityWindowInfo(racedWindow,
+                AccessibilityWindowInfo.TYPE_APPLICATION, true, true));
+        AccessibilityService.root = node(YOUTUBE, racedWindow, "reel_recycler",
+                node(YOUTUBE, racedWindow, "reel_player_page_container"));
+        requireScanBy(SystemClock.now + 2_500, "new silent viewer before its focus changes");
+        Runnable stale = Handler.takeWorkerResult();
+        AccessibilityService.windows = List.of(FOCUSED);
+        AccessibilityService.root = node("example.other", WINDOW, "outside", VIEWER);
+        stale.run();
+        backCount(3, "watcher result cannot Back the app after a silent switch");
     }
 
     private static void agedViewerResultWithoutNewEvent(ProbeService service) throws InterruptedException {
@@ -82,7 +218,7 @@ public final class ProbeServiceScanTest {
         scanBy(SystemClock.now + 100, "initial partial read");
         expectLiveStatus("last: ambiguous");
         scanBy(SystemClock.now + 250, "one fresh read after partial tree");
-        if (Handler.runNextBefore(SystemClock.now + 2_000)) throw new AssertionError("Recovery loop after one event");
+        noCallback(1_099, "no extra event recovery before the normal watcher interval");
         backCount(startingBacks, "no Back after two partial reads");
 
         emit(service, AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED, YOUTUBE, window);
@@ -137,7 +273,7 @@ public final class ProbeServiceScanTest {
         SystemClock.now = eventTime + 2_001;
         confirmed.run(); // The fresh scan is < 1s old, but the retry deadline has passed.
         backCount(startingBacks, "no Back using a result outside the event retry deadline");
-        if (Handler.runNextBefore(SystemClock.now + 2_000)) throw new AssertionError("Expired recovery repeated");
+        noCallback(1_099, "expired recovery cannot repeat before the normal watcher interval");
     }
 
     private static void retryCannotActAfterFocusLoss(ProbeService service) throws InterruptedException {
@@ -160,7 +296,7 @@ public final class ProbeServiceScanTest {
         result.run(); // An equally layered application blocks the Back even if it isn't focused.
         expectLiveStatus("last: not foreground");
         backCount(startingBacks, "foreground guard applies to fresh recovery reads");
-        if (Handler.runNextBefore(SystemClock.now + 2_000)) throw new AssertionError("Recovery after focus loss");
+        noCallback(1_099, "no event recovery after focus loss");
     }
 
     private static void diagnosticSuspendsLiveRead(ProbeService service) throws InterruptedException {
@@ -244,7 +380,7 @@ public final class ProbeServiceScanTest {
         }
         long stop = SystemClock.now + 2_500;
         while (Handler.runNextBefore(stop)) Handler.applyWorkerResult();
-        if (Handler.runNextBefore(stop + 2_000)) throw new AssertionError("Unbounded burst rechecks");
+        noCallback(1_099, "after the burst only the normal watcher interval remains");
         backCount(startingBacks + 6, "nothing repeats after repeated burst");
     }
 
@@ -407,7 +543,7 @@ public final class ProbeServiceScanTest {
             AccessibilityService.root = ORDINARY;
             scanBy(entry + 1_350, "second ordinary scan without event");
             while (Handler.runNextBefore(entry + 2_100)) Handler.applyWorkerResult();
-            if (Handler.runNextBefore(entry + 2_800)) throw new AssertionError("Unbounded post-Back polling");
+            noCallback(1_099, "fast post-Back rechecks end and only the watcher remains");
             backCount(attempt, "no second Back on same viewer or ordinary content");
         }
     }

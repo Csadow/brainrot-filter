@@ -15,4 +15,8 @@ javac -Xlint:all -Werror -classpath "$android_jar" -d "$out" \
   "app/src/main/java/$package/"{ProbePolicy,ProbeService,ViewerBlocker}.java \
   tests/ProbeServiceTest.java tests/ProbeServiceScanTest.java
 java -cp "$out:$android_jar" io.github.csadow.brainrotfilter.ProbeServiceTest
-java -cp "$out:$android_jar" io.github.csadow.brainrotfilter.ProbeServiceScanTest
+java -cp "$out:$android_jar" io.github.csadow.brainrotfilter.ProbeServiceScanTest "$@"
+if [[ $# -eq 0 ]]; then
+  java -cp "$out:$android_jar" io.github.csadow.brainrotfilter.ProbeServiceScanTest watch
+  java -cp "$out:$android_jar" io.github.csadow.brainrotfilter.ProbeServiceScanTest scope
+fi

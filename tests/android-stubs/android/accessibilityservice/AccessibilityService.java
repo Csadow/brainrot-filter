@@ -34,8 +34,14 @@ public abstract class AccessibilityService extends Context {
     public void onDestroy() {}
     public abstract void onAccessibilityEvent(AccessibilityEvent event);
     public abstract void onInterrupt();
-    public AccessibilityNodeInfo getRootInActiveWindow(int prefetch) { return root; }
-    public List<AccessibilityWindowInfo> getWindows() { return windows; }
+    public static int rootReads;
+    public static int windowReads;
+    public AccessibilityNodeInfo getRootInActiveWindow(int prefetch) {
+        if (prefetch != 0) throw new AssertionError("Unexpected prefetch");
+        rootReads++;
+        return root;
+    }
+    public List<AccessibilityWindowInfo> getWindows() { windowReads++; return windows; }
     public boolean clearCache() { return true; }
     public boolean performGlobalAction(int action) {
         if (action != GLOBAL_ACTION_BACK) throw new AssertionError(action);

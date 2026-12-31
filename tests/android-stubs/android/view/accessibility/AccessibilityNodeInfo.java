@@ -21,6 +21,13 @@ public record AccessibilityNodeInfo(int getWindowId, CharSequence getPackageName
     public boolean isVisibleToUser() { return true; }
     public boolean refresh() { return canRefresh.getAsBoolean(); }
     public void getBoundsInScreen(Rect bounds) { throw new AssertionError("Live scan read bounds"); }
-    public int getChildCount() { return children.length; }
+    public String getViewIdResourceName() {
+        if ("example.other".contentEquals(getPackageName)) throw new AssertionError("Non-target resource ID read");
+        return getViewIdResourceName;
+    }
+    public int getChildCount() {
+        if ("example.other".contentEquals(getPackageName)) throw new AssertionError("Non-target traversal");
+        return children.length;
+    }
     public AccessibilityNodeInfo getChild(int index, int prefetch) { return children[index]; }
 }

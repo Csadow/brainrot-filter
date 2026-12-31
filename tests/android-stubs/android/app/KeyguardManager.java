@@ -1,5 +1,6 @@
 package android.app;
 
 public class KeyguardManager {
-    public boolean isKeyguardLocked() { return false; }
+    public static boolean locked;
+    public boolean isKeyguardLocked() { return locked; }
 }
