@@ -35,6 +35,7 @@ public final class ProbeService extends AccessibilityService {
     private static final int NODE_BUDGET = 300;
     private static final long SCAN_INTERVAL_MS = 250;
     private static final long SCAN_SETTLE_MS = 100;
+    private static final long POST_BACK_RECHECK_MS = 2_000;
     private static final int LIVE_EVENTS = AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
             | AccessibilityEvent.TYPE_WINDOWS_CHANGED;
     private static final int LIVE_FLAG = AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS;
@@ -66,8 +67,9 @@ public final class ProbeService extends AccessibilityService {
     private int targetWindow = -1;
     private long windowGeneration;
     private long nextScan;
-    private boolean scanQueued;
+    private long scanDue = -1;
     private boolean scanAgain;
+    private long postBackUntil = -1;
     private AtomicBoolean scanCancellation;
 
     public ProbeService() { this(System::currentTimeMillis); }
@@ -332,7 +334,7 @@ public final class ProbeService extends AccessibilityService {
         int type = event.getEventType();
         if (type == AccessibilityEvent.TYPE_WINDOWS_CHANGED) {
             if ((event.getWindowChanges() & WINDOW_CHANGES) != 0) {
-                invalidateScan();
+                invalidateInFlightScan();
                 queueScan(SCAN_SETTLE_MS);
             }
             return;
@@ -343,8 +345,8 @@ public final class ProbeService extends AccessibilityService {
         String target = owner == null ? null : owner.toString();
         int window = event.getWindowId();
         if (!ProbePolicy.supports(target) || window < 1) return;
-        if (type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
-                || !target.equals(targetPackage) || window != targetWindow) invalidateScan();
+        if (!target.equals(targetPackage) || window != targetWindow) invalidateScan();
+        else if (type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) invalidateInFlightScan();
         targetPackage = target;
         targetWindow = window;
         queueScan(SCAN_SETTLE_MS);
@@ -357,26 +359,37 @@ public final class ProbeService extends AccessibilityService {
     }
 
     private void invalidateScan() {
-        windowGeneration++;
+        invalidateInFlightScan();
         blocker.interrupted();
-        if (scanCancellation != null) scanCancellation.set(true);
         handler.removeCallbacks(scan);
-        scanQueued = false;
+        scanDue = -1;
         scanAgain = false;
+        postBackUntil = -1;
+    }
+
+    private void invalidateInFlightScan() {
+        // An event invalidates an old tree, not a queued fresh read or two complete scans'
+        // departure evidence. A continuous event stream must not move a queued read later.
+        windowGeneration++;
+        if (scanCancellation != null) scanCancellation.set(true);
     }
 
     private void queueScan(long delay) {
-        if (!mayScan() || scanQueued) return;
+        if (!mayScan()) return;
         if (scanCancellation != null) {
             scanAgain = true;
             return;
         }
-        scanQueued = true;
-        handler.postDelayed(scan, Math.max(delay, nextScan - SystemClock.elapsedRealtime()));
+        long now = SystemClock.elapsedRealtime();
+        long due = Math.max(now + delay, nextScan);
+        if (scanDue >= 0 && scanDue <= due) return;
+        handler.removeCallbacks(scan);
+        scanDue = due;
+        handler.postDelayed(scan, due - now);
     }
 
     private void startScan() {
-        scanQueued = false;
+        scanDue = -1;
         if (!mayScan()) return;
         String target = targetPackage;
         int window = targetWindow;
@@ -388,19 +401,19 @@ public final class ProbeService extends AccessibilityService {
         Runnable expire = () -> cancelled.set(true);
         handler.postDelayed(expire, ViewerBlocker.SCAN_MAX_AGE_MS);
         worker.execute(() -> {
-            String viewer = null;
+            ProbePolicy.Surface surface = null;
             try {
                 if (!cancelled.get() && isForegroundWindow(window)) {
                     clearCache(); // Don't classify nodes cached before the newest events.
                     AccessibilityNodeInfo root = cancelled.get() ? null : getRootInActiveWindow(0);
                     if (ownsRoot(root, target, window)) {
-                        viewer = ProbePolicy.classify(target, wrap(root), NODE_BUDGET, cancelled);
+                        surface = ProbePolicy.classify(target, wrap(root), NODE_BUDGET, cancelled);
                     }
                 }
             } catch (IllegalStateException | SecurityException unavailable) {
                 // A disappearing or inaccessible window is inconclusive.
             }
-            String result = viewer;
+            ProbePolicy.Surface result = surface;
             handler.post(() -> {
                 handler.removeCallbacks(expire);
                 scanCancellation = null;
@@ -408,17 +421,24 @@ public final class ProbeService extends AccessibilityService {
                 scanAgain = false;
                 if (!cancelled.get()) applyScan(target, window, token, started, result);
                 if (again) queueScan(SCAN_SETTLE_MS);
+                scheduleRecheck();
             });
         });
     }
 
-    private void applyScan(String target, int window, long token, long started, String viewer) {
+    private void scheduleRecheck() {
+        if (!mayScan()) return;
+        long now = SystemClock.elapsedRealtime();
+        long minimumDelay = Math.max(SCAN_SETTLE_MS, nextScan - now);
+        if (now + minimumDelay <= postBackUntil) queueScan(minimumDelay);
+        long ordinary = blocker.ordinaryRecheckDelay(now, targetPackage, targetWindow, minimumDelay);
+        if (ordinary >= 0) queueScan(ordinary);
+    }
+
+    private void applyScan(String target, int window, long token, long started, ProbePolicy.Surface surface) {
         long now = SystemClock.elapsedRealtime();
         if (!mayScan() || !ViewerBlocker.canUseScan(now, started, token, windowGeneration, true)) return;
-        if (viewer == null) {
-            blocker.observe(now, target, window, null);
-            return;
-        }
+        if (surface == null) return;
         try {
             // Back is global, not addressed to a package. Recheck current focus and ownership
             // after traversal, immediately before considering an action.
@@ -427,14 +447,12 @@ public final class ProbeService extends AccessibilityService {
                     && ownsRoot(current, target, window) && isForegroundWindow(window);
             now = SystemClock.elapsedRealtime();
             if (!ViewerBlocker.canUseScan(now, started, token, windowGeneration, foreground)) return;
-            if (blocker.observe(now, target, window, viewer)) {
+            if (blocker.observe(now, target, window, surface)) {
                 if (performGlobalAction(GLOBAL_ACTION_BACK)) {
-                    Toast.makeText(this, viewer + " blocked", Toast.LENGTH_SHORT).show();
+                    Toast.makeText(this, surface.viewer + " blocked", Toast.LENGTH_SHORT).show();
                 }
-                queueScan(SCAN_INTERVAL_MS);
-            } else if (blocker.needsOrdinaryRecheck(target, window)) {
-                queueScan(ViewerBlocker.RECHECK_MS);
-            } else if (!viewer.isEmpty() && blocker.retryAfterBack(now) > 0) {
+                postBackUntil = now + POST_BACK_RECHECK_MS;
+            } else if (surface.isViewer() && blocker.retryAfterBack(now) > 0) {
                 queueScan(blocker.retryAfterBack(now));
             }
         } catch (IllegalStateException | SecurityException unavailable) {

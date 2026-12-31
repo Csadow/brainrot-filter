@@ -106,12 +106,12 @@ public final class ProbePolicyTest {
             public int childCount() { return 1; }
             public ProbePolicy.Node childAt(int index) { return shorts.children()[0]; }
         };
-        if (!"YouTube Shorts".equals(ProbePolicy.classify(YT, viewerWithoutBounds, 20, cancelled))
-                || !"Instagram Reels".equals(ProbePolicy.classify(IG, reels, 20, cancelled))
-                || !"".equals(ProbePolicy.classify(YT, watch, 20, cancelled))
-                || !"".equals(ProbePolicy.classify(IG, feed, 20, cancelled))
+        if (ProbePolicy.classify(YT, viewerWithoutBounds, 20, cancelled) != ProbePolicy.Surface.SHORTS
+                || ProbePolicy.classify(IG, reels, 20, cancelled) != ProbePolicy.Surface.REELS
+                || ProbePolicy.classify(YT, watch, 20, cancelled) != ProbePolicy.Surface.ORDINARY
+                || ProbePolicy.classify(IG, feed, 20, cancelled) != ProbePolicy.Surface.ORDINARY
                 || ProbePolicy.classify(IG, shorts, 20, cancelled) != null
-                || ProbePolicy.classify(YT, shorts, 2, cancelled) != null
+                || ProbePolicy.classify(YT, shorts, 2, cancelled) != ProbePolicy.Surface.PARTIAL_VIEWER
                 || ProbePolicy.classify(YT, new Node(YT, null, true, (Node) null), 20, cancelled) != null
                 || ProbePolicy.classify(YT, shorts, 20, new AtomicBoolean(true)) != null) {
             throw new AssertionError("Live classifier did not distinguish confirmed, ordinary, and unknown");
@@ -124,8 +124,19 @@ public final class ProbePolicyTest {
             public int childCount() { return 1; }
             public ProbePolicy.Node childAt(int index) { return shorts.children()[0]; }
         };
-        if (ProbePolicy.classify(YT, staleSignal, 20, cancelled) != null) {
+        if (ProbePolicy.classify(YT, staleSignal, 20, cancelled) != ProbePolicy.Surface.PARTIAL_VIEWER) {
             throw new AssertionError("Stale evidence must fail open");
+        }
+        ViewerBlocker blocker = new ViewerBlocker();
+        blocker.setEnabled(true);
+        if (!blocker.observe(0, YT, 7, ProbePolicy.classify(YT, shorts, 20, cancelled))) {
+            throw new AssertionError("Expected initial Back");
+        }
+        Node partial = new Node(YT, YT + ":id/reel_recycler", true);
+        blocker.observe(1_000, YT, 7, ProbePolicy.classify(YT, watch, 20, cancelled));
+        if (blocker.observe(1_500, YT, 7, ProbePolicy.classify(YT, partial, 20, cancelled))
+                || blocker.observe(2_000, YT, 7, ProbePolicy.classify(YT, shorts, 20, cancelled))) {
+            throw new AssertionError("A partial viewer must neither trigger Back nor rearm it");
         }
         System.out.println("Probe policy and live classifier checks passed.");
     }

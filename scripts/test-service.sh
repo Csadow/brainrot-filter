@@ -11,7 +11,8 @@ out=$(mktemp -d "${TMPDIR:-/tmp}/brainrot-service-test.XXXXXX")
 trap 'rm -rf -- "$out"' EXIT
 package=io/github/csadow/brainrotfilter
 javac -Xlint:all -Werror -classpath "$android_jar" -d "$out" \
-  tests/android-stubs/android/*/*.java \
+  tests/android-stubs/android/*/*.java tests/android-stubs/android/view/accessibility/*.java \
   "app/src/main/java/$package/"{ProbePolicy,ProbeService,ViewerBlocker}.java \
-  tests/ProbeServiceTest.java
+  tests/ProbeServiceTest.java tests/ProbeServiceScanTest.java
 java -cp "$out:$android_jar" io.github.csadow.brainrotfilter.ProbeServiceTest
+java -cp "$out:$android_jar" io.github.csadow.brainrotfilter.ProbeServiceScanTest

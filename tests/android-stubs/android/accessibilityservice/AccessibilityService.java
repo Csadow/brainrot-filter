@@ -11,6 +11,10 @@ import java.util.List;
 public abstract class AccessibilityService extends Context {
     public static final int GLOBAL_ACTION_BACK = 1;
     public static boolean acceptDynamicInfo = true;
+    public static AccessibilityNodeInfo root;
+    public static List<AccessibilityWindowInfo> windows = List.of();
+    public static int backCalls;
+    public static boolean acceptBack = true;
     private int events = AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED;
     private int flags = AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS;
     public AccessibilityServiceInfo getServiceInfo() {
@@ -30,8 +34,12 @@ public abstract class AccessibilityService extends Context {
     public void onDestroy() {}
     public abstract void onAccessibilityEvent(AccessibilityEvent event);
     public abstract void onInterrupt();
-    public AccessibilityNodeInfo getRootInActiveWindow(int prefetch) { throw new AssertionError(); }
-    public List<AccessibilityWindowInfo> getWindows() { throw new AssertionError(); }
-    public boolean clearCache() { throw new AssertionError(); }
-    public boolean performGlobalAction(int action) { throw new AssertionError(); }
+    public AccessibilityNodeInfo getRootInActiveWindow(int prefetch) { return root; }
+    public List<AccessibilityWindowInfo> getWindows() { return windows; }
+    public boolean clearCache() { return true; }
+    public boolean performGlobalAction(int action) {
+        if (action != GLOBAL_ACTION_BACK) throw new AssertionError(action);
+        backCalls++;
+        return acceptBack;
+    }
 }

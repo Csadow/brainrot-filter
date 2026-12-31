@@ -13,12 +13,22 @@ final class ProbePolicy {
     static final String YOUTUBE = "com.google.android.youtube";
     static final String INSTAGRAM = "com.instagram.android";
     private static final Pattern ID_NAME = Pattern.compile("[A-Za-z_][A-Za-z0-9_]{0,127}");
-    private static final Rule SHORTS = new Rule(YOUTUBE, "YouTube Shorts", "reel_recycler",
+    private static final Rule SHORTS = new Rule(YOUTUBE, Surface.SHORTS, "reel_recycler",
             "reel_player_page_container");
-    private static final Rule REELS = new Rule(INSTAGRAM, "Instagram Reels", "clips_viewer_view_pager",
+    private static final Rule REELS = new Rule(INSTAGRAM, Surface.REELS, "clips_viewer_view_pager",
             "clips_viewer_video_layout");
     private static final Result NOT_INSPECTED = new Result(false, false, Collections.emptyList(),
-            Collections.emptyList(), "");
+            Collections.emptyList(), null);
+    private static final Result INCOMPLETE_VIEWER = new Result(false, false, Collections.emptyList(),
+            Collections.emptyList(), Surface.PARTIAL_VIEWER);
+
+    enum Surface {
+        ORDINARY(""), PARTIAL_VIEWER(""), SHORTS("YouTube Shorts"), REELS("Instagram Reels");
+
+        final String viewer;
+        Surface(String viewer) { this.viewer = viewer; }
+        boolean isViewer() { return !viewer.isEmpty(); }
+    }
 
     interface Node {
         String owner();
@@ -35,22 +45,22 @@ final class ProbePolicy {
         private final boolean truncated;
         private final List<String> ids;
         private final List<String> rows;
-        private final String viewer;
+        private final Surface surface;
 
         Result(boolean inspected, boolean truncated, List<String> ids, List<String> rows,
-               String viewer) {
+               Surface surface) {
             this.inspected = inspected;
             this.truncated = truncated;
             this.ids = Collections.unmodifiableList(new ArrayList<>(ids));
             this.rows = Collections.unmodifiableList(new ArrayList<>(rows));
-            this.viewer = viewer;
+            this.surface = surface;
         }
 
         boolean inspected() { return inspected; }
         boolean truncated() { return truncated; }
         List<String> ids() { return ids; }
         List<String> rows() { return rows; }
-        String viewer() { return viewer; }
+        String viewer() { return surface == null ? "" : surface.viewer; }
     }
 
     private static final class Frame {
@@ -68,12 +78,12 @@ final class ProbePolicy {
     private ProbePolicy() {}
 
     private static final class Rule {
-        final String label;
+        final Surface surface;
         final String first;
         final String second;
 
-        Rule(String target, String label, String first, String second) {
-            this.label = label;
+        Rule(String target, Surface surface, String first, String second) {
+            this.surface = surface;
             this.first = target + ":id/" + first;
             this.second = target + ":id/" + second;
         }
@@ -85,10 +95,10 @@ final class ProbePolicy {
         return inspect(target, root, budget, cancelled, true);
     }
 
-    // Live checks do not collect diagnostic IDs, bounds, or rows. null means fail open.
-    static String classify(String target, Node root, int budget, AtomicBoolean cancelled) {
-        Result scan = inspect(target, root, budget, cancelled, false);
-        return scan.inspected() && !scan.truncated() ? scan.viewer() : null;
+    // Live checks do not collect diagnostic IDs, bounds, or rows. An unavailable tree or
+    // a partial viewer can never trigger Back, but a viewer hint invalidates departure evidence.
+    static Surface classify(String target, Node root, int budget, AtomicBoolean cancelled) {
+        return inspect(target, root, budget, cancelled, false).surface;
     }
 
     private static Result inspect(String target, Node root, int budget, AtomicBoolean cancelled,
@@ -107,7 +117,9 @@ final class ProbePolicy {
         Node current = root;
         int count = 1;
         while (!cancelled.get()) {
-            if (current == null && !diagnostic) return NOT_INSPECTED;
+            if (current == null && !diagnostic) {
+                return first == null && second == null ? NOT_INSPECTED : INCOMPLETE_VIEWER;
+            }
             if (current != null && target.equals(current.owner()) && current.visible()) {
                 String id = current.id();
                 if (rule.first.equals(id)) first = current;
@@ -134,10 +146,14 @@ final class ProbePolicy {
                 if (cancelled.get()) break;
                 boolean truncated = !stack.isEmpty();
                 boolean matched = !truncated && first != null && second != null;
-                if (matched && !diagnostic && (!confirm(first, target, rule.first, cancelled)
-                        || !confirm(second, target, rule.second, cancelled))) return NOT_INSPECTED;
-                return new Result(true, truncated, new ArrayList<>(ids), rows,
-                        matched ? rule.label : "");
+                if (matched && !diagnostic) matched = confirm(first, target, rule.first, cancelled)
+                        && confirm(second, target, rule.second, cancelled);
+                if (cancelled.get()) return NOT_INSPECTED;
+                Surface surface = null;
+                if (matched) surface = rule.surface;
+                else if (first != null || second != null) surface = Surface.PARTIAL_VIEWER;
+                else if (!truncated) surface = Surface.ORDINARY;
+                return new Result(true, truncated, new ArrayList<>(ids), rows, surface);
             }
             Frame parent = stack.peek();
             if (cancelled.get()) break;

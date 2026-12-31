@@ -1,5 +1,7 @@
 package android.content;
 
+import android.app.KeyguardManager;
+import android.os.PowerManager;
 import java.lang.reflect.Proxy;
 import java.util.HashMap;
 import java.util.Map;
@@ -44,5 +46,9 @@ public class Context {
         return null;
     }
     public void unregisterReceiver(BroadcastReceiver receiver) {}
-    public <T> T getSystemService(Class<T> type) { throw new AssertionError(); }
+    public <T> T getSystemService(Class<T> type) {
+        if (type == PowerManager.class) return type.cast(new PowerManager());
+        if (type == KeyguardManager.class) return type.cast(new KeyguardManager());
+        throw new AssertionError(type);
+    }
 }

@@ -5,7 +5,8 @@ import java.util.Map;
 
 /** Main-thread state for opt-in and at-most-once Back attempts on a viewer screen. */
 final class ViewerBlocker {
-    static final long RECHECK_MS = 500;
+    private static final long RECHECK_MS = 500;
+    private static final long ORDINARY_EVIDENCE_MS = 1_500;
     static final long SCAN_MAX_AGE_MS = 1_000;
     private static final long BACK_COOLDOWN_MS = 800;
     private static final long PAUSE_DELAY_MS = 30_000;
@@ -59,18 +60,16 @@ final class ViewerBlocker {
         for (Entry entry : attempted.values()) entry.ordinarySince = -1;
     }
 
-    // null = inconclusive, empty = complete ordinary tree, nonempty = confirmed viewer.
-    boolean observe(long now, String target, int window, String viewer) {
+    boolean observe(long now, String target, int window, ProbePolicy.Surface surface) {
         if (!enabled || isPaused(now) || !ProbePolicy.supports(target) || window < 1) return false;
         Entry entry = attempted.get(window);
         if (entry != null && !target.equals(entry.target)) entry = null;
-        if (viewer == null) {
-            if (entry != null) entry.ordinarySince = -1;
-            return false;
-        }
-        if (viewer.isEmpty()) {
+        // An unavailable read cannot prove departure or contradict a recent complete read.
+        if (surface == null) return false;
+        if (surface == ProbePolicy.Surface.ORDINARY) {
             if (entry != null) {
-                if (entry.ordinarySince < 0) entry.ordinarySince = now;
+                // Only a second complete read without either viewer marker can release the latch.
+                if (!hasOrdinaryEvidence(entry, now)) entry.ordinarySince = now;
                 else if (now - entry.ordinarySince >= RECHECK_MS) attempted.remove(window);
             }
             return false;
@@ -79,7 +78,7 @@ final class ViewerBlocker {
             entry.ordinarySince = -1;
             return false;
         }
-        if (retryAfterBack(now) > 0) return false;
+        if (!surface.isViewer() || retryAfterBack(now) > 0) return false;
         if (attempted.size() >= MAX_LATCHES) attempted.remove(attempted.keySet().iterator().next());
         attempted.put(window, new Entry(target)); // Latch even if Android rejects Back.
         lastBack = now;
@@ -93,8 +92,14 @@ final class ViewerBlocker {
         return currentWindow && scanGeneration == generation && now - started <= SCAN_MAX_AGE_MS;
     }
 
-    boolean needsOrdinaryRecheck(String target, int window) {
+    private static boolean hasOrdinaryEvidence(Entry entry, long now) {
+        return entry.ordinarySince >= 0 && now - entry.ordinarySince <= ORDINARY_EVIDENCE_MS;
+    }
+
+    long ordinaryRecheckDelay(long now, String target, int window, long minimumDelay) {
         Entry entry = attempted.get(window);
-        return entry != null && target.equals(entry.target) && entry.ordinarySince >= 0;
+        if (entry == null || !target.equals(entry.target) || !hasOrdinaryEvidence(entry, now)) return -1;
+        long delay = Math.max(minimumDelay, entry.ordinarySince + RECHECK_MS - now);
+        return now + delay <= entry.ordinarySince + ORDINARY_EVIDENCE_MS ? delay : -1;
     }
 }
