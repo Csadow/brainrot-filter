@@ -11,7 +11,12 @@ public class Context {
     public static final int MODE_PRIVATE = 0;
     private static final Map<String, Map<String, Object>> STORE = new HashMap<>();
     public String getPackageName() { return "io.github.csadow.brainrotfilter"; }
-    public ContentResolver getContentResolver() { return null; }
+    private final ContentResolver resolver = new ContentResolver();
+    private BroadcastReceiver receiver;
+    public ContentResolver getContentResolver() { return resolver; }
+    public void broadcast(String action) {
+        if (receiver != null) receiver.onReceive(this, new Intent(action));
+    }
     public SharedPreferences getSharedPreferences(String name, int mode) {
         Map<String, Object> values = STORE.computeIfAbsent(name, key -> new HashMap<>());
         return (SharedPreferences) Proxy.newProxyInstance(getClass().getClassLoader(),
@@ -43,9 +48,12 @@ public class Context {
                 });
     }
     public Intent registerReceiver(BroadcastReceiver receiver, IntentFilter filter, int flags) {
+        this.receiver = receiver;
         return null;
     }
-    public void unregisterReceiver(BroadcastReceiver receiver) {}
+    public void unregisterReceiver(BroadcastReceiver receiver) {
+        if (this.receiver == receiver) this.receiver = null;
+    }
     public <T> T getSystemService(Class<T> type) {
         if (type == PowerManager.class) return type.cast(new PowerManager());
         if (type == KeyguardManager.class) return type.cast(new KeyguardManager());

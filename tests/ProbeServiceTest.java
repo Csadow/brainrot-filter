@@ -22,7 +22,7 @@ public final class ProbeServiceTest {
         replacement.onServiceConnected();
         expectArmed(replacement, true, "saved opt-in rearms a freshly created service");
         expectStatus("armed");
-        if (!ProbeService.blockingStatus().contains("no target event yet")) {
+        if (!ProbeService.blockingStatus().contains("no target check yet")) {
             throw new AssertionError("A fresh binding should distinguish armed from having received a target");
         }
         testPauseRecreation(replacement);
