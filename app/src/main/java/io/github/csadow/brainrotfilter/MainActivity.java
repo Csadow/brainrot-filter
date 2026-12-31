@@ -3,6 +3,8 @@ package io.github.csadow.brainrotfilter;
 import android.app.Activity;
 import android.content.Intent;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.provider.Settings;
 import android.widget.Button;
 import android.widget.LinearLayout;
@@ -13,6 +15,15 @@ public final class MainActivity extends Activity {
     private TextView status;
     private Button youtube;
     private Button instagram;
+    private Button blocking;
+    private Button pause;
+    private final Handler handler = new Handler(Looper.getMainLooper());
+    private final Runnable updateControls = new Runnable() {
+        @Override public void run() {
+            refreshControls();
+            handler.postDelayed(this, 500);
+        }
+    };
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
@@ -25,16 +36,28 @@ public final class MainActivity extends Activity {
         setContentView(scroll);
 
         TextView intro = new TextView(this);
-        intro.setText("Brainrot Probe — diagnostics only\n\n"
-                + "Nothing is blocked. A timed sample reads visible resource IDs, UI structure, and bounds "
-                + "in the app you select and reports experimental viewer matches. "
-                + "It does not read messages, post text, or screenshots. Results stay in memory until cleared, "
-                + "replaced, or the service stops. Nothing is uploaded.\n\n"
-                + "Start a sample, switch to the target screen within 12 seconds, wait for the timer, "
-                + "then return here to see the result.");
+        intro.setText("Brainrot Probe — viewer-blocking prototype\n\n"
+                + "Blocking starts off. If you turn it on, Brainrot Probe checks visible resource IDs "
+                + "in YouTube and Instagram and presses Back on confirmed Shorts and Reels viewers. "
+                + "It does not hide tabs or feed previews. Blocking and pause settings reset when "
+                + "the service stops. Nothing is saved or uploaded.");
         body.addView(intro);
         button(body, "Open Accessibility settings", () ->
                 startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)));
+        blocking = button(body, "Turn on viewer blocking", () -> {
+            ProbeService.toggleBlocking();
+            refreshControls();
+        });
+        pause = button(body, "Request 5-minute pause (30-second wait)", () -> {
+            ProbeService.togglePause();
+            refreshControls();
+        });
+        TextView diagnostic = new TextView(this);
+        diagnostic.setText("\nManual diagnostic\nA sample temporarily suspends blocking and reads "
+                + "visible resource IDs, structure, and bounds, not screen text, descriptions, "
+                + "or screenshots. Switch to the selected app within 12 seconds, leave the test "
+                + "screen open, then return here for the result.");
+        body.addView(diagnostic);
         youtube = button(body, "Sample YouTube in 12 seconds", () -> arm(ProbePolicy.YOUTUBE));
         instagram = button(body, "Sample Instagram in 12 seconds", () -> arm(ProbePolicy.INSTAGRAM));
         button(body, "Refresh result", this::refresh);
@@ -61,12 +84,32 @@ public final class MainActivity extends Activity {
     @Override protected void onResume() {
         super.onResume();
         refresh();
+        handler.post(updateControls);
+    }
+
+    @Override protected void onPause() {
+        handler.removeCallbacks(updateControls);
+        super.onPause();
     }
 
     private void refresh() {
+        refreshControls();
+        status.setText(ProbeService.status());
+    }
+
+    private void refreshControls() {
         boolean enabled = ProbeService.isConnected();
         youtube.setEnabled(enabled);
         instagram.setEnabled(enabled);
-        status.setText(ProbeService.status());
+        boolean blockingEnabled = ProbeService.blockingEnabled();
+        blocking.setEnabled(enabled);
+        String blockingLabel = blockingEnabled ? "Turn off viewer blocking" : "Turn on viewer blocking";
+        if (!blockingLabel.contentEquals(blocking.getText())) blocking.setText(blockingLabel);
+        pause.setEnabled(blockingEnabled);
+        long seconds = (ProbeService.pauseRemaining() + 999) / 1_000;
+        String label = seconds == 0 ? "Request 5-minute pause (30-second wait)"
+                : (ProbeService.isPaused() ? "Resume now (" + seconds + "s left)"
+                : "Cancel pause request (starts in " + seconds + "s)");
+        if (!label.contentEquals(pause.getText())) pause.setText(label);
     }
 }

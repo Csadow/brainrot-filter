@@ -6,5 +6,7 @@ classes=build/test-classes
 mkdir -p "$classes"
 javac -Xlint:all -Werror -d "$classes" \
   "$source_dir/java/io/github/csadow/brainrotfilter/ProbePolicy.java" \
-  tests/ProbePolicyTest.java
+  "$source_dir/java/io/github/csadow/brainrotfilter/ViewerBlocker.java" \
+  tests/ProbePolicyTest.java tests/ViewerBlockerTest.java
 java -cp "$classes" io.github.csadow.brainrotfilter.ProbePolicyTest
+java -cp "$classes" io.github.csadow.brainrotfilter.ViewerBlockerTest

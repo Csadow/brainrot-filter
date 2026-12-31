@@ -13,6 +13,10 @@ final class ProbePolicy {
     static final String YOUTUBE = "com.google.android.youtube";
     static final String INSTAGRAM = "com.instagram.android";
     private static final Pattern ID_NAME = Pattern.compile("[A-Za-z_][A-Za-z0-9_]{0,127}");
+    private static final Rule SHORTS = new Rule(YOUTUBE, "YouTube Shorts", "reel_recycler",
+            "reel_player_page_container");
+    private static final Rule REELS = new Rule(INSTAGRAM, "Instagram Reels", "clips_viewer_view_pager",
+            "clips_viewer_video_layout");
     private static final Result NOT_INSPECTED = new Result(false, false, Collections.emptyList(),
             Collections.emptyList(), "");
 
@@ -20,6 +24,7 @@ final class ProbePolicy {
         String owner();
         String id();
         boolean visible();
+        default boolean refresh() { return true; }
         default String bounds() { return "-"; }
         int childCount();
         Node childAt(int index);
@@ -62,30 +67,64 @@ final class ProbePolicy {
 
     private ProbePolicy() {}
 
+    private static final class Rule {
+        final String label;
+        final String first;
+        final String second;
+
+        Rule(String target, String label, String first, String second) {
+            this.label = label;
+            this.first = target + ":id/" + first;
+            this.second = target + ":id/" + second;
+        }
+    }
+
+    static boolean supports(String target) { return YOUTUBE.equals(target) || INSTAGRAM.equals(target); }
+
     static Result inspect(String target, Node root, int budget, AtomicBoolean cancelled) {
-        if (cancelled.get() || !(YOUTUBE.equals(target) || INSTAGRAM.equals(target)) || root == null
+        return inspect(target, root, budget, cancelled, true);
+    }
+
+    // Live checks do not collect diagnostic IDs, bounds, or rows. null means fail open.
+    static String classify(String target, Node root, int budget, AtomicBoolean cancelled) {
+        Result scan = inspect(target, root, budget, cancelled, false);
+        return scan.inspected() && !scan.truncated() ? scan.viewer() : null;
+    }
+
+    private static Result inspect(String target, Node root, int budget, AtomicBoolean cancelled,
+                                  boolean diagnostic) {
+        if (cancelled.get() || !supports(target) || root == null
                 || !target.equals(root.owner()) || !root.visible() || budget < 1) {
             return NOT_INSPECTED;
         }
         String prefix = target + ":id/";
+        Rule rule = YOUTUBE.equals(target) ? SHORTS : REELS;
+        Node first = null;
+        Node second = null;
         TreeSet<String> ids = new TreeSet<>();
         List<String> rows = new ArrayList<>();
         Deque<Frame> stack = new ArrayDeque<>();
         Node current = root;
         int count = 1;
         while (!cancelled.get()) {
+            if (current == null && !diagnostic) return NOT_INSPECTED;
             if (current != null && target.equals(current.owner()) && current.visible()) {
                 String id = current.id();
-                String name = "-";
-                if (id != null && id.startsWith(prefix)
-                        && id.length() <= prefix.length() + 128
-                        && ID_NAME.matcher(id.substring(prefix.length())).matches()) {
-                    ids.add(id);
-                    name = id.substring(prefix.length());
+                if (rule.first.equals(id)) first = current;
+                if (rule.second.equals(id)) second = current;
+                int row = -1;
+                if (diagnostic) {
+                    String name = "-";
+                    if (id != null && id.startsWith(prefix)
+                            && id.length() <= prefix.length() + 128
+                            && ID_NAME.matcher(id.substring(prefix.length())).matches()) {
+                        ids.add(id);
+                        name = id.substring(prefix.length());
+                    }
+                    row = rows.size();
+                    int parent = stack.isEmpty() ? -1 : stack.peek().row;
+                    rows.add(row + " " + parent + " " + name + " " + current.bounds());
                 }
-                int row = rows.size();
-                int parent = stack.isEmpty() ? -1 : stack.peek().row;
-                rows.add(row + " " + parent + " " + name + " " + current.bounds());
                 stack.push(new Frame(current, row));
             }
             while (!stack.isEmpty() && stack.peek().next >= stack.peek().count) {
@@ -94,8 +133,11 @@ final class ProbePolicy {
             if (stack.isEmpty() || count >= budget) {
                 if (cancelled.get()) break;
                 boolean truncated = !stack.isEmpty();
+                boolean matched = !truncated && first != null && second != null;
+                if (matched && !diagnostic && (!confirm(first, target, rule.first, cancelled)
+                        || !confirm(second, target, rule.second, cancelled))) return NOT_INSPECTED;
                 return new Result(true, truncated, new ArrayList<>(ids), rows,
-                        truncated ? "" : matchViewer(target, prefix, ids));
+                        matched ? rule.label : "");
             }
             Frame parent = stack.peek();
             if (cancelled.get()) break;
@@ -105,11 +147,8 @@ final class ProbePolicy {
         return NOT_INSPECTED;
     }
 
-    private static String matchViewer(String target, String prefix, TreeSet<String> ids) {
-        if (YOUTUBE.equals(target) && ids.contains(prefix + "reel_recycler")
-                && ids.contains(prefix + "reel_player_page_container")) return "YouTube Shorts";
-        if (INSTAGRAM.equals(target) && ids.contains(prefix + "clips_viewer_view_pager")
-                && ids.contains(prefix + "clips_viewer_video_layout")) return "Instagram Reels";
-        return "";
+    private static boolean confirm(Node node, String target, String id, AtomicBoolean cancelled) {
+        return !cancelled.get() && node.refresh() && target.equals(node.owner())
+                && node.visible() && id.equals(node.id()) && !cancelled.get();
     }
 }

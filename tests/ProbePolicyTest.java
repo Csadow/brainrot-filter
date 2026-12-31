@@ -98,6 +98,35 @@ public final class ProbePolicyTest {
         if (!ProbePolicy.inspect(YT, watch, 20, cancelled).viewer().isEmpty()) {
             throw new AssertionError("Regular video must not match");
         }
-        System.out.println("15 probe policy checks passed.");
+        ProbePolicy.Node viewerWithoutBounds = new ProbePolicy.Node() {
+            public String owner() { return YT; }
+            public String id() { return YT + ":id/reel_recycler"; }
+            public String bounds() { throw new AssertionError("Live scan read bounds"); }
+            public boolean visible() { return true; }
+            public int childCount() { return 1; }
+            public ProbePolicy.Node childAt(int index) { return shorts.children()[0]; }
+        };
+        if (!"YouTube Shorts".equals(ProbePolicy.classify(YT, viewerWithoutBounds, 20, cancelled))
+                || !"Instagram Reels".equals(ProbePolicy.classify(IG, reels, 20, cancelled))
+                || !"".equals(ProbePolicy.classify(YT, watch, 20, cancelled))
+                || !"".equals(ProbePolicy.classify(IG, feed, 20, cancelled))
+                || ProbePolicy.classify(IG, shorts, 20, cancelled) != null
+                || ProbePolicy.classify(YT, shorts, 2, cancelled) != null
+                || ProbePolicy.classify(YT, new Node(YT, null, true, (Node) null), 20, cancelled) != null
+                || ProbePolicy.classify(YT, shorts, 20, new AtomicBoolean(true)) != null) {
+            throw new AssertionError("Live classifier did not distinguish confirmed, ordinary, and unknown");
+        }
+        ProbePolicy.Node staleSignal = new ProbePolicy.Node() {
+            public String owner() { return YT; }
+            public String id() { return YT + ":id/reel_recycler"; }
+            public boolean visible() { return true; }
+            public boolean refresh() { return false; }
+            public int childCount() { return 1; }
+            public ProbePolicy.Node childAt(int index) { return shorts.children()[0]; }
+        };
+        if (ProbePolicy.classify(YT, staleSignal, 20, cancelled) != null) {
+            throw new AssertionError("Stale evidence must fail open");
+        }
+        System.out.println("Probe policy and live classifier checks passed.");
     }
 }
