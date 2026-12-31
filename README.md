@@ -4,13 +4,15 @@ An Android project to block YouTube Shorts and Instagram Reels inside the offici
 
 See the [development plan](docs/DEVELOPMENT.md) for milestones and release criteria.
 
-## Current build: viewer-blocking prototype (0.6)
+## Current build: viewer-blocking prototype (0.7)
 
 Blocking is off by default. When opted in, Brainrot Probe uses experimental resource-ID pairs from Galaxy A35 samples to recognize open Shorts and Reels viewers and attempt one Back per confirmed entry. Unknown, truncated, stale, or obscured windows are left alone. Tabs and feed previews are untouched. This is not the pilot release.
 
-Version 0.6 keeps the existing explicit opt-in and pause settings. Upgrading from 0.3 still requires opting in. Brainrot Probe saves that choice and pause timing in private on-device settings. When Android reconnects the service and the Accessibility permission is still granted, it restores the choice and any remaining pause. The pause uses elapsed time within a boot, including sleep, and the device clock to account for time across a reboot. A pause is discarded if the rebooted clock is earlier than the request. The app status distinguishes armed, off, paused, sampling, and not armed.
+Version 0.7 keeps the existing explicit opt-in and pause settings. Upgrading from 0.3 still requires opting in. Brainrot Probe saves that choice and pause timing in private on-device settings. When Android reconnects the service and the Accessibility permission is still granted, it restores the choice and any remaining pause. The pause uses elapsed time within a boot, including sleep, and the device clock to account for time across a reboot. A pause is discarded if the rebooted clock is earlier than the request. The app status distinguishes armed, off, paused, sampling, and not armed.
 
 After Back, the service briefly rechecks the foreground window without relying on more events. Two complete ordinary reads at least 500 ms apart can rearm a same-window viewer. A faster re-entry can also qualify if one complete ordinary read is followed by a confirmed viewer with a different outer accessibility node, and a fresh check confirms that viewer again. Retries are bounded, and the 800 ms minimum between Back attempts is unchanged. An unavailable read cannot rearm; a partial viewer match clears departure evidence and never triggers Back. If Android exposes no intervening ordinary screen or reuses the same node after a brief departure, a rapid reopen may be indistinguishable and is left alone. This change has local regression coverage; it has not been verified on a phone.
+
+If a target event is delivered but the live read is stale, incomplete, or unavailable, the service can make one additional fresh read within two seconds of that event's delivery when no other read is already scheduled. The retry still needs current foreground and viewer evidence, does not retry a rejected Back, and does not start polling if no target event was delivered. **Live checks** shows the latest decision and in-memory counts for this service session, with no screen text, resource IDs, or other UI data. Open Brainrot Probe after a miss to read those counts without starting a manual sample.
 
 Live checks use package, window and visible resource-ID signals, not node text, descriptions, or screenshots. The original timed diagnostic still reports IDs, parent relationships and bounds for the selected app and suspends blocking until the sample finishes or is cancelled. There are no network or storage permissions. Diagnostic results are held in memory only.
 

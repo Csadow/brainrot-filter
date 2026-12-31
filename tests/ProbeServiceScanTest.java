@@ -24,6 +24,7 @@ public final class ProbeServiceScanTest {
         service.onServiceConnected();
         try {
             ProbeService.toggleBlocking();
+            expectLiveStatus("no target event yet");
             AccessibilityService.windows = List.of(FOCUSED);
             if (args.length == 0) {
                 checksBeforeFirstBack(service);
@@ -38,10 +39,158 @@ public final class ProbeServiceScanTest {
             if (args.length == 0 || "mixed".equals(args[0])) mixedWindowFloodDoesNotDebounce(service);
             if (args.length == 0 || "burst".equals(args[0])) sixRapidEntries(service);
             if (args.length == 0 || "distinct".equals(args[0])) distinctWindowMissDuringCooldown(service);
+            if (args.length == 0 || "age".equals(args[0])) agedViewerResultWithoutNewEvent(service);
+            if (args.length == 0 || "partial".equals(args[0])) partialReadRetriesOnce(service);
+            if (args.length == 0 || "recheck".equals(args[0])) transientMarkerRefreshFailure(service);
+            if (args.length == 0 || "deadline".equals(args[0])) retryCannotOutliveOriginalEvent(service);
+            if (args.length == 0 || "focus".equals(args[0])) retryCannotActAfterFocusLoss(service);
+            if (args.length == 0 || "diagnostic".equals(args[0])) diagnosticSuspendsLiveRead(service);
             System.out.println("Live service scan checks passed.");
         } finally {
             service.onDestroy();
         }
+    }
+
+    private static void agedViewerResultWithoutNewEvent(ProbeService service) throws InterruptedException {
+        int startingBacks = AccessibilityService.backCalls;
+        int window = 28;
+        SystemClock.now += 3_000;
+        AccessibilityService.windows = List.of(new AccessibilityWindowInfo(
+                window, AccessibilityWindowInfo.TYPE_APPLICATION, true, true));
+        AccessibilityService.root = node(YOUTUBE, window, "reel_recycler",
+                node(YOUTUBE, window, "reel_player_page_container"));
+        emit(service, AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED, YOUTUBE, window);
+        requireScanBy(SystemClock.now + 100, "only delivered event");
+        Runnable result = Handler.takeWorkerResult();
+        SystemClock.now += 1_001;
+        requireScanBy(SystemClock.now, "age cancellation runs before result applies");
+        result.run();
+        backCount(startingBacks, "expired confirmation cannot trigger Back");
+        expectLiveStatus("last: stale");
+        scanBy(SystemClock.now + 250, "fresh retry on persistent viewer without new events");
+        backCount(startingBacks + 1, "only the fresh retry triggers Back");
+    }
+
+    private static void partialReadRetriesOnce(ProbeService service) throws InterruptedException {
+        int window = 29;
+        int startingBacks = AccessibilityService.backCalls;
+        SystemClock.now += 3_000;
+        AccessibilityService.windows = List.of(new AccessibilityWindowInfo(
+                window, AccessibilityWindowInfo.TYPE_APPLICATION, true, true));
+        AccessibilityService.root = node(YOUTUBE, window, "reel_recycler");
+        emit(service, AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED, YOUTUBE, window);
+        scanBy(SystemClock.now + 100, "initial partial read");
+        expectLiveStatus("last: ambiguous");
+        scanBy(SystemClock.now + 250, "one fresh read after partial tree");
+        if (Handler.runNextBefore(SystemClock.now + 2_000)) throw new AssertionError("Recovery loop after one event");
+        backCount(startingBacks, "no Back after two partial reads");
+
+        emit(service, AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED, YOUTUBE, window);
+        scanBy(SystemClock.now + 250, "another event permits a new partial read");
+        AccessibilityService.root = node(YOUTUBE, window, "reel_recycler",
+                node(YOUTUBE, window, "reel_player_page_container"));
+        scanBy(SystemClock.now + 250, "viewer tree settles without another event");
+        backCount(startingBacks + 1, "settled viewer blocked only after fresh confirmation");
+    }
+
+    private static void transientMarkerRefreshFailure(ProbeService service) throws InterruptedException {
+        int window = 30;
+        int startingBacks = AccessibilityService.backCalls;
+        SystemClock.now += 3_000;
+        AccessibilityService.windows = List.of(new AccessibilityWindowInfo(
+                window, AccessibilityWindowInfo.TYPE_APPLICATION, true, true));
+        boolean[] oldMarkerRefreshes = {true};
+        AccessibilityService.root = node(YOUTUBE, window, "outer", new AccessibilityNodeInfo(window, YOUTUBE,
+                YOUTUBE + ":id/reel_recycler", 30_000, () -> oldMarkerRefreshes[0],
+                node(YOUTUBE, window, "reel_player_page_container")));
+        emit(service, AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED, YOUTUBE, window);
+        requireScanBy(SystemClock.now + 100, "viewer scan before marker changes");
+        Runnable result = Handler.takeWorkerResult();
+        oldMarkerRefreshes[0] = false;
+        AccessibilityService.root = node(YOUTUBE, window, "reel_recycler",
+                node(YOUTUBE, window, "reel_player_page_container"));
+        result.run();
+        backCount(startingBacks, "stale old markers must not trigger Back");
+        expectLiveStatus("last: stale");
+        scanBy(SystemClock.now + 250, "new tree read after stale marker refresh");
+        backCount(startingBacks + 1, "new markers confirmed without relying on another event");
+    }
+
+    private static void retryCannotOutliveOriginalEvent(ProbeService service) throws InterruptedException {
+        int window = 31;
+        int startingBacks = AccessibilityService.backCalls;
+        SystemClock.now += 3_000;
+        long eventTime = SystemClock.now;
+        AccessibilityService.windows = List.of(new AccessibilityWindowInfo(
+                window, AccessibilityWindowInfo.TYPE_APPLICATION, true, true));
+        AccessibilityService.root = node(YOUTUBE, window, "reel_recycler");
+        emit(service, AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED, YOUTUBE, window);
+        requireScanBy(eventTime + 100, "partial tree before delayed worker callback");
+        Runnable partial = Handler.takeWorkerResult();
+        SystemClock.now = eventTime + 1_500;
+        partial.run(); // Main-thread age check even when the timeout callback hasn't run.
+        expectLiveStatus("last: stale");
+        AccessibilityService.root = node(YOUTUBE, window, "reel_recycler",
+                node(YOUTUBE, window, "reel_player_page_container"));
+        requireScanBy(eventTime + 1_600, "recovery starts within event lifetime");
+        Runnable confirmed = Handler.takeWorkerResult();
+        SystemClock.now = eventTime + 2_001;
+        confirmed.run(); // The fresh scan is < 1s old, but the retry deadline has passed.
+        backCount(startingBacks, "no Back using a result outside the event retry deadline");
+        if (Handler.runNextBefore(SystemClock.now + 2_000)) throw new AssertionError("Expired recovery repeated");
+    }
+
+    private static void retryCannotActAfterFocusLoss(ProbeService service) throws InterruptedException {
+        int window = 33;
+        int startingBacks = AccessibilityService.backCalls;
+        SystemClock.now += 3_000;
+        AccessibilityWindowInfo focused = new AccessibilityWindowInfo(
+                window, AccessibilityWindowInfo.TYPE_APPLICATION, true, true);
+        AccessibilityService.windows = List.of(focused);
+        AccessibilityService.root = null;
+        emit(service, AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED, YOUTUBE, window);
+        scanBy(SystemClock.now + 100, "unavailable first read");
+        expectLiveStatus("last: unavailable");
+        AccessibilityService.root = node(YOUTUBE, window, "reel_recycler",
+                node(YOUTUBE, window, "reel_player_page_container"));
+        requireScanBy(SystemClock.now + 250, "fresh viewer recovery before focus loss");
+        Runnable result = Handler.takeWorkerResult();
+        AccessibilityService.windows = List.of(focused, new AccessibilityWindowInfo(
+                window + 1, AccessibilityWindowInfo.TYPE_APPLICATION, false, false));
+        result.run(); // An equally layered application blocks the Back even if it isn't focused.
+        expectLiveStatus("last: not foreground");
+        backCount(startingBacks, "foreground guard applies to fresh recovery reads");
+        if (Handler.runNextBefore(SystemClock.now + 2_000)) throw new AssertionError("Recovery after focus loss");
+    }
+
+    private static void diagnosticSuspendsLiveRead(ProbeService service) throws InterruptedException {
+        int window = 32;
+        int startingBacks = AccessibilityService.backCalls;
+        SystemClock.now += 3_000;
+        AccessibilityService.windows = List.of(new AccessibilityWindowInfo(
+                window, AccessibilityWindowInfo.TYPE_APPLICATION, true, true));
+        AccessibilityService.root = node(YOUTUBE, window, "reel_recycler",
+                node(YOUTUBE, window, "reel_player_page_container"));
+        emit(service, AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED, YOUTUBE, window);
+        requireScanBy(SystemClock.now + 100, "viewer before manual diagnostic");
+        Runnable live = Handler.takeWorkerResult();
+        ProbeService.arm(YOUTUBE);
+        live.run();
+        backCount(startingBacks, "pending manual diagnostic invalidates the live result");
+        AccessibilityNodeInfo viewer = AccessibilityService.root;
+        AccessibilityService.root = null; // Keep the diagnostic at the unavailable-root boundary.
+        requireScanBy(SystemClock.now + 12_000, "manual diagnostic starts");
+        Runnable sample = Handler.takeWorkerResult();
+        AccessibilityService.root = viewer;
+        emit(service, AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED, YOUTUBE, window);
+        if (Handler.runNextBefore(SystemClock.now + 500)) throw new AssertionError("Scan during diagnostic");
+        ProbeService.discard();
+        sample.run();
+        if (!ProbeService.status().equals("Ready. No sample taken.")) {
+            throw new AssertionError("Cancelled sample overwrote status");
+        }
+        scanBy(SystemClock.now + 250, "live scan resumes without needing another event");
+        backCount(startingBacks + 1, "cancelled diagnostic leaves live blocking armed");
     }
 
     private static void distinctWindowMissDuringCooldown(ProbeService service) throws InterruptedException {
@@ -271,6 +420,7 @@ public final class ProbeServiceScanTest {
         emit(service, AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED);
         scanBy(entry + 100, "rejected Back attempt");
         backCount(13, "Android gets one Back attempt even if it rejects it");
+        expectLiveStatus("last: Back rejected");
         while (Handler.runNextBefore(entry + 2_800)) Handler.applyWorkerResult();
         backCount(13, "Back rejection does not release latch");
     }
@@ -300,6 +450,14 @@ public final class ProbeServiceScanTest {
     private static void scanBy(long deadline, String reason) throws InterruptedException {
         requireScanBy(deadline, reason);
         Handler.applyWorkerResult();
+    }
+
+    private static void expectLiveStatus(String value) {
+        String status = ProbeService.blockingStatus();
+        if (!status.contains(value)) throw new AssertionError("Missing " + value + " in " + status);
+        if (status.contains("reel_recycler") || status.contains(YOUTUBE)) {
+            throw new AssertionError("Live status leaked a resource ID or package: " + status);
+        }
     }
 
     private static void backCount(int expected, String reason) {

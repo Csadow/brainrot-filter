@@ -36,6 +36,7 @@ public final class ProbeService extends AccessibilityService {
     private static final long SCAN_INTERVAL_MS = 250;
     private static final long SCAN_SETTLE_MS = 100;
     private static final long POST_BACK_RECHECK_MS = 2_000;
+    private static final long READ_RETRY_WINDOW_MS = 2_000;
     private static final int LIVE_EVENTS = AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
             | AccessibilityEvent.TYPE_WINDOWS_CHANGED;
     private static final int LIVE_FLAG = AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS;
@@ -44,6 +45,21 @@ public final class ProbeService extends AccessibilityService {
             | AccessibilityEvent.WINDOWS_CHANGE_REMOVED | AccessibilityEvent.WINDOWS_CHANGE_LAYER
             | AccessibilityEvent.WINDOWS_CHANGE_PIP;
     private static ProbeService connected;
+
+    private enum Decision {
+        STALE("stale", true), UNAVAILABLE("unavailable", true), AMBIGUOUS("ambiguous", true),
+        NOT_FOREGROUND("not foreground", false), ORDINARY("ordinary", false),
+        HELD("held by entry guard/cooldown", false), BACK_SENT("Back sent", false),
+        BACK_REJECTED("Back rejected", false);
+
+        final String label;
+        final boolean retryable;
+
+        Decision(String label, boolean retryable) {
+            this.label = label;
+            this.retryable = retryable;
+        }
+    }
 
     private final LongSupplier wallClock;
     private final Handler handler = new Handler(Looper.getMainLooper());
@@ -54,7 +70,8 @@ public final class ProbeService extends AccessibilityService {
     private String status = "Ready. No sample taken.";
     private String blockingNotice = "";
     private final ViewerBlocker blocker = new ViewerBlocker();
-    private final Runnable scan = this::startScan;
+    private final Runnable scan = () -> startScan(-1);
+    private final Runnable readRetry = this::startReadRetry;
     private final Runnable pauseBoundary = this::updatePause;
     private final BroadcastReceiver screenState = new BroadcastReceiver() {
         @Override public void onReceive(Context context, Intent intent) {
@@ -70,7 +87,10 @@ public final class ProbeService extends AccessibilityService {
     private long scanDue = -1;
     private boolean scanAgain;
     private long postBackUntil = -1;
+    private long readRetryUntil = -1;
     private AtomicBoolean scanCancellation;
+    private final long[] decisionCounts = new long[Decision.values().length];
+    private Decision lastDecision;
 
     public ProbeService() { this(System::currentTimeMillis); }
 
@@ -151,7 +171,25 @@ public final class ProbeService extends AccessibilityService {
         } else if (isPaused()) state = "paused";
         else if (pauseRemaining() > 0) state = "armed (pause pending)";
         else state = "armed";
-        return "Viewer blocking: " + state + "." + service.blockingNotice;
+        return "Viewer blocking: " + state + "." + service.blockingNotice + service.liveSummary();
+    }
+
+    private String liveSummary() {
+        StringBuilder summary = new StringBuilder("\nLive checks (this service session): last: ");
+        if (lastDecision == null) {
+            return summary.append(targetPackage == null ? "no target event yet" : "no result yet").toString();
+        }
+        summary.append(lastDecision.label).append(". Totals:");
+        for (Decision decision : Decision.values()) {
+            long count = decisionCounts[decision.ordinal()];
+            if (count > 0) summary.append(' ').append(decision.label).append('=').append(count).append(';');
+        }
+        return summary.toString();
+    }
+
+    private void record(Decision decision) {
+        lastDecision = decision;
+        decisionCounts[decision.ordinal()]++;
     }
 
     static void arm(String target) {
@@ -349,6 +387,7 @@ public final class ProbeService extends AccessibilityService {
         else if (type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) invalidateInFlightScan();
         targetPackage = target;
         targetWindow = window;
+        readRetryUntil = SystemClock.elapsedRealtime() + READ_RETRY_WINDOW_MS;
         queueScan(SCAN_SETTLE_MS);
     }
 
@@ -371,6 +410,7 @@ public final class ProbeService extends AccessibilityService {
         invalidateInFlightScan();
         blocker.interrupted();
         postBackUntil = -1;
+        clearReadRetry();
     }
 
     private void invalidateInFlightScan() {
@@ -382,6 +422,7 @@ public final class ProbeService extends AccessibilityService {
 
     private void queueScan(long delay) {
         if (!mayScan()) return;
+        handler.removeCallbacks(readRetry); // Normal work supersedes a pending recovery read.
         if (scanCancellation != null) {
             scanAgain = true;
             return;
@@ -394,18 +435,39 @@ public final class ProbeService extends AccessibilityService {
         handler.postDelayed(scan, due - now);
     }
 
-    private void startScan() {
+    private void clearReadRetry() {
+        handler.removeCallbacks(readRetry);
+        readRetryUntil = -1;
+    }
+
+    private void startReadRetry() {
+        long deadline = readRetryUntil;
+        clearReadRetry(); // This callback cannot replenish its own allowance.
+        if (SystemClock.elapsedRealtime() < deadline) startScan(deadline);
+    }
+
+    private void scheduleReadRetry() {
+        if (!mayScan() || scanDue >= 0) return;
+        long now = SystemClock.elapsedRealtime();
+        long due = Math.max(now + SCAN_SETTLE_MS, nextScan);
+        if (due >= readRetryUntil) return;
+        handler.postDelayed(readRetry, due - now);
+    }
+
+    private void startScan(long retryDeadline) {
         scanDue = -1;
         if (!mayScan()) return;
         String target = targetPackage;
         int window = targetWindow;
         long token = windowGeneration;
         long started = SystemClock.elapsedRealtime();
+        long deadline = retryDeadline < 0 ? started + ViewerBlocker.SCAN_MAX_AGE_MS
+                : Math.min(retryDeadline, started + ViewerBlocker.SCAN_MAX_AGE_MS);
         nextScan = started + SCAN_INTERVAL_MS;
         AtomicBoolean cancelled = new AtomicBoolean();
         scanCancellation = cancelled;
         Runnable expire = () -> cancelled.set(true);
-        handler.postDelayed(expire, ViewerBlocker.SCAN_MAX_AGE_MS);
+        handler.postDelayed(expire, deadline - started);
         worker.execute(() -> {
             ProbePolicy.Result classification = null;
             boolean lostForeground = false;
@@ -428,9 +490,17 @@ public final class ProbeService extends AccessibilityService {
                 scanCancellation = null;
                 boolean again = scanAgain;
                 scanAgain = false;
-                if (!cancelled.get()) applyScan(target, window, token, started, result, noForeground, cancelled);
+                boolean retry = false;
+                if (mayScan()) {
+                    Decision decision = cancelled.get() || token != windowGeneration ? Decision.STALE
+                            : applyScan(target, window, token, started, deadline, result, noForeground, cancelled);
+                    record(decision);
+                    retry = decision.retryable && token == windowGeneration;
+                    if (!retry && !again) clearReadRetry();
+                }
                 if (again) queueScan(SCAN_SETTLE_MS);
                 scheduleRecheck();
+                if (retry) scheduleReadRetry();
             });
         });
     }
@@ -446,16 +516,17 @@ public final class ProbeService extends AccessibilityService {
         if (burst >= 0) queueScan(burst);
     }
 
-    private void applyScan(String target, int window, long token, long started,
+    private Decision applyScan(String target, int window, long token, long started, long deadline,
                            ProbePolicy.Result result, boolean lostForeground, AtomicBoolean cancelled) {
         long now = SystemClock.elapsedRealtime();
-        if (!mayScan() || !ViewerBlocker.canUseScan(now, started, token, windowGeneration, true)) return;
+        if (now > deadline) return Decision.STALE;
         if (lostForeground) {
             blocker.interrupted();
-            return;
+            return Decision.NOT_FOREGROUND;
         }
         ProbePolicy.Surface surface = result == null ? null : result.surface();
-        if (surface == null) return;
+        if (surface == null) return Decision.UNAVAILABLE;
+        Decision[] verificationFailure = {null};
         try {
             // Back is global, not addressed to a package. Recheck current focus and ownership
             // after traversal, immediately before considering an action.
@@ -464,26 +535,48 @@ public final class ProbeService extends AccessibilityService {
                     && ownsRoot(current, target, window);
             boolean foreground = isForegroundWindow(window);
             now = SystemClock.elapsedRealtime();
-            if (!ViewerBlocker.canUseScan(now, started, token, windowGeneration, true)) return;
-            if (!foreground) blocker.interrupted();
-            if (!ownsCurrent || !foreground) return;
+            if (now > deadline || !ViewerBlocker.canUseScan(now, started, token, windowGeneration, true)) {
+                return Decision.STALE;
+            }
+            if (!foreground) {
+                blocker.interrupted();
+                return Decision.NOT_FOREGROUND;
+            }
+            if (!ownsCurrent) return Decision.UNAVAILABLE;
             if (blocker.observe(now, target, window, surface, result.containerKey, () -> {
                 // The root can still belong to the same window after the viewer is gone.
-                if (!result.viewerStillVisible(target, cancelled)) return -1;
+                if (!result.viewerStillVisible(target, cancelled)) {
+                    verificationFailure[0] = Decision.STALE;
+                    return -1;
+                }
                 boolean stillForeground = isForegroundWindow(window);
-                if (!stillForeground) blocker.interrupted();
+                if (!stillForeground) {
+                    blocker.interrupted();
+                    verificationFailure[0] = Decision.NOT_FOREGROUND;
+                    return -1;
+                }
                 long verifiedAt = SystemClock.elapsedRealtime();
-                return mayScan() && ViewerBlocker.canUseScan(verifiedAt, started, token,
-                        windowGeneration, stillForeground) ? verifiedAt : -1;
+                if (!mayScan() || verifiedAt > deadline || !ViewerBlocker.canUseScan(verifiedAt,
+                        started, token, windowGeneration, stillForeground)) {
+                    verificationFailure[0] = Decision.STALE;
+                    return -1;
+                }
+                return verifiedAt;
             })) {
-                if (performGlobalAction(GLOBAL_ACTION_BACK)) {
+                boolean sent = performGlobalAction(GLOBAL_ACTION_BACK);
+                if (sent) {
                     Toast.makeText(this, surface.viewer + " blocked", Toast.LENGTH_SHORT).show();
                 }
                 postBackUntil = SystemClock.elapsedRealtime() + POST_BACK_RECHECK_MS;
+                return sent ? Decision.BACK_SENT : Decision.BACK_REJECTED;
             }
         } catch (IllegalStateException | SecurityException unavailable) {
             // Leave the current screen alone.
+            return Decision.UNAVAILABLE;
         }
+        if (verificationFailure[0] != null) return verificationFailure[0];
+        if (surface == ProbePolicy.Surface.PARTIAL_VIEWER) return Decision.AMBIGUOUS;
+        return surface.isViewer() ? Decision.HELD : Decision.ORDINARY;
     }
 
     private static boolean ownsRoot(AccessibilityNodeInfo root, String target, int window) {

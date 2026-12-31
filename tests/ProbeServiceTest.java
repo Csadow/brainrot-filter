@@ -22,6 +22,9 @@ public final class ProbeServiceTest {
         replacement.onServiceConnected();
         expectArmed(replacement, true, "saved opt-in rearms a freshly created service");
         expectStatus("armed");
+        if (!ProbeService.blockingStatus().contains("no target event yet")) {
+            throw new AssertionError("A fresh binding should distinguish armed from having received a target");
+        }
         testPauseRecreation(replacement);
         testPauseAfterBoot();
         AccessibilityService.acceptDynamicInfo = false;
@@ -115,7 +118,7 @@ public final class ProbeServiceTest {
     }
 
     private static void expectStatus(String state) {
-        String actual = ProbeService.blockingStatus();
+        String actual = ProbeService.blockingStatus().split("\n", 2)[0];
         if (!actual.equals("Viewer blocking: " + state + ".")) throw new AssertionError(actual);
     }
 
