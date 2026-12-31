@@ -16,7 +16,7 @@ trap 'rm -rf -- "$out"' EXIT
 mkdir -p build "$out/classes" "$out/dex"
 aapt2 compile --dir "$source_dir/res" -o "$out/resources.zip"
 aapt2 link -I "$android_jar" --manifest "$source_dir/AndroidManifest.xml" \
-  --version-code 3 --version-name 0.3.0-viewer-probe -o "$out/unsigned.apk" "$out/resources.zip"
+  --version-code 4 --version-name 0.4.0-viewer-probe -o "$out/unsigned.apk" "$out/resources.zip"
 javac --release 8 -Xlint:all -Werror -classpath "$android_jar" -d "$out/classes" \
   "$source_dir"/java/io/github/csadow/brainrotfilter/*.java
 jar cf "$out/classes.jar" -C "$out/classes" .

@@ -4,14 +4,17 @@ import android.accessibilityservice.AccessibilityService;
 import android.accessibilityservice.AccessibilityServiceInfo;
 import android.app.KeyguardManager;
 import android.content.BroadcastReceiver;
+import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.content.SharedPreferences;
 import android.graphics.Rect;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.PowerManager;
 import android.os.SystemClock;
+import android.provider.Settings;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.accessibility.AccessibilityWindowInfo;
@@ -20,24 +23,35 @@ import android.widget.Toast;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.LongSupplier;
 
 public final class ProbeService extends AccessibilityService {
+    private static final String PREFERENCES = "viewer_blocking";
+    private static final String OPTED_IN = "viewer_blocking_opt_in";
+    private static final String PAUSE_BOOT = "pause_boot_count";
+    private static final String PAUSE_ELAPSED = "pause_requested_elapsed";
+    private static final String PAUSE_WALL = "pause_requested_wall";
     private static final long DELAY_MS = 12_000;
     private static final int NODE_BUDGET = 300;
     private static final long SCAN_INTERVAL_MS = 250;
     private static final long SCAN_SETTLE_MS = 100;
+    private static final int LIVE_EVENTS = AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
+            | AccessibilityEvent.TYPE_WINDOWS_CHANGED;
+    private static final int LIVE_FLAG = AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS;
     private static final int WINDOW_CHANGES = AccessibilityEvent.WINDOWS_CHANGE_ACTIVE
             | AccessibilityEvent.WINDOWS_CHANGE_FOCUSED | AccessibilityEvent.WINDOWS_CHANGE_ADDED
             | AccessibilityEvent.WINDOWS_CHANGE_REMOVED | AccessibilityEvent.WINDOWS_CHANGE_LAYER
             | AccessibilityEvent.WINDOWS_CHANGE_PIP;
     private static ProbeService connected;
 
+    private final LongSupplier wallClock;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private Runnable pending;
     private AtomicBoolean activeCancellation;
     private long generation;
     private String status = "Ready. No sample taken.";
+    private String blockingNotice = "";
     private final ViewerBlocker blocker = new ViewerBlocker();
     private final Runnable scan = this::startScan;
     private final Runnable pauseBoundary = this::updatePause;
@@ -56,12 +70,34 @@ public final class ProbeService extends AccessibilityService {
     private boolean scanAgain;
     private AtomicBoolean scanCancellation;
 
+    public ProbeService() { this(System::currentTimeMillis); }
+
+    ProbeService(LongSupplier wallClock) { this.wallClock = wallClock; }
+
     static boolean isConnected() { return connected != null; }
 
     static boolean blockingEnabled() { return connected != null && connected.blocker.isEnabled(); }
 
+    static boolean blockingOptedIn() {
+        return connected != null && connected.preferences().getBoolean(OPTED_IN, false);
+    }
+
     static void toggleBlocking() {
-        if (connected != null) connected.setBlocking(!blockingEnabled());
+        if (connected == null) return;
+        ProbeService service = connected;
+        SharedPreferences preferences = service.preferences();
+        boolean enabled = !preferences.getBoolean(OPTED_IN, false);
+        if (enabled && !service.permissionGranted()) return;
+        service.blockingNotice = "";
+        if (!clearPause(preferences.edit().putBoolean(OPTED_IN, enabled)).commit()) {
+            // A failed commit can still change the cached preference in this process.
+            if (enabled) preferences.edit().putBoolean(OPTED_IN, false).commit();
+            service.setBlocking(false);
+            service.blockingNotice = " Could not save the change. Use Android Accessibility "
+                    + "settings to disable the service if needed.";
+            return;
+        }
+        service.setBlocking(enabled);
     }
 
     static long pauseRemaining() {
@@ -74,14 +110,46 @@ public final class ProbeService extends AccessibilityService {
 
     static void togglePause() {
         if (!blockingEnabled()) return;
-        if (pauseRemaining() > 0) connected.blocker.cancelPause();
-        else connected.blocker.requestPause(SystemClock.elapsedRealtime());
-        connected.updatePause();
+        ProbeService service = connected;
+        service.blockingNotice = "";
+        long now = SystemClock.elapsedRealtime();
+        SharedPreferences.Editor edit = service.preferences().edit();
+        if (service.blocker.nextPauseChange(now) > 0) {
+            if (!clearPause(edit).commit()) {
+                service.blockingNotice = " Could not save the pause change.";
+                return;
+            }
+            service.blocker.cancelPause();
+        } else {
+            if (!edit.putInt(PAUSE_BOOT, service.bootCount())
+                    .putLong(PAUSE_ELAPSED, now).putLong(PAUSE_WALL, service.wallClock.getAsLong())
+                    .commit()) {
+                service.blockingNotice = " Could not save the pause change.";
+                return;
+            }
+            service.blocker.requestPause(now);
+        }
+        service.updatePause();
     }
 
     static String status() {
         return connected == null ? "Enable Brainrot Probe in Accessibility settings."
                 : connected.status;
+    }
+
+    static String blockingStatus() {
+        ProbeService service = connected;
+        if (service == null) return "Viewer blocking: not armed (Accessibility service disconnected).";
+        String state;
+        if (!blockingOptedIn()) state = "off";
+        else if (!blockingEnabled() || !hasLiveInfo(service.getServiceInfo())) {
+            state = "not armed (opt-in saved; live Accessibility configuration unavailable)";
+        } else if (service.pending != null || service.activeCancellation != null) {
+            state = "suspended for manual diagnostic";
+        } else if (isPaused()) state = "paused";
+        else if (pauseRemaining() > 0) state = "armed (pause pending)";
+        else state = "armed";
+        return "Viewer blocking: " + state + "." + service.blockingNotice;
     }
 
     static void arm(String target) {
@@ -157,35 +225,88 @@ public final class ProbeService extends AccessibilityService {
         }
     }
 
-    @Override protected void onServiceConnected() { connected = this; }
+    private SharedPreferences preferences() {
+        return getSharedPreferences(PREFERENCES, MODE_PRIVATE);
+    }
+
+    private static SharedPreferences.Editor clearPause(SharedPreferences.Editor edit) {
+        return edit.remove(PAUSE_BOOT).remove(PAUSE_ELAPSED).remove(PAUSE_WALL);
+    }
+
+    private int bootCount() {
+        return Settings.Global.getInt(getContentResolver(), Settings.Global.BOOT_COUNT, -1);
+    }
+
+    private void restorePause() {
+        SharedPreferences preferences = preferences();
+        long wallRequest = preferences.getLong(PAUSE_WALL, -1);
+        blocker.cancelPause();
+        if (wallRequest < 0) return;
+        long now = SystemClock.elapsedRealtime();
+        int boot = bootCount();
+        long elapsedRequest = preferences.getLong(PAUSE_ELAPSED, Long.MIN_VALUE);
+        boolean sameBoot = boot >= 0 && boot == preferences.getInt(PAUSE_BOOT, -1)
+                && elapsedRequest != Long.MIN_VALUE;
+        // Elapsed time includes sleep but resets at reboot. Use civil time only to bridge boots,
+        // then re-anchor to the new boot's monotonic clock. Never restart the full countdown.
+        long age = sameBoot ? now - elapsedRequest : wallClock.getAsLong() - wallRequest;
+        if (!blocker.restorePause(now, age)) {
+            clearPause(preferences.edit()).commit();
+        } else if (!sameBoot && boot >= 0) {
+            preferences.edit().putInt(PAUSE_BOOT, boot).putLong(PAUSE_ELAPSED, now - age).commit();
+        }
+    }
+
+    private boolean permissionGranted() {
+        String services = Settings.Secure.getString(getContentResolver(),
+                Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
+        if (services == null) return false;
+        ComponentName own = new ComponentName(this, ProbeService.class);
+        for (String service : services.split(":")) {
+            if (own.equals(ComponentName.unflattenFromString(service))) return true;
+        }
+        return false;
+    }
+
+    @Override protected void onServiceConnected() {
+        connected = this;
+        setBlocking(preferences().getBoolean(OPTED_IN, false) && permissionGranted());
+        if (blocker.isEnabled()) {
+            restorePause();
+            updatePause();
+        }
+    }
 
     private void setBlocking(boolean enabled) {
-        blocker.setEnabled(enabled);
+        blocker.setEnabled(false);
         targetPackage = null;
         targetWindow = -1;
         invalidateScan();
         handler.removeCallbacks(pauseBoundary);
         AccessibilityServiceInfo info = getServiceInfo();
         if (info == null) {
-            blocker.setEnabled(false);
             unregisterScreenReceiver();
             return;
         }
-        int liveEvents = AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
-                | AccessibilityEvent.TYPE_WINDOWS_CHANGED;
-        int liveFlag = AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS;
-        info.eventTypes = enabled ? info.eventTypes | liveEvents : info.eventTypes & ~liveEvents;
-        info.flags = enabled ? info.flags | liveFlag : info.flags & ~liveFlag;
+        info.eventTypes = enabled ? info.eventTypes | LIVE_EVENTS : info.eventTypes & ~LIVE_EVENTS;
+        info.flags = enabled ? info.flags | LIVE_FLAG : info.flags & ~LIVE_FLAG;
         setServiceInfo(info);
-        if (enabled && !screenReceiverRegistered) {
+        boolean armed = enabled && hasLiveInfo(getServiceInfo());
+        blocker.setEnabled(armed);
+        if (armed && !screenReceiverRegistered) {
             IntentFilter filter = new IntentFilter(Intent.ACTION_SCREEN_OFF);
             filter.addAction(Intent.ACTION_SCREEN_ON);
             filter.addAction(Intent.ACTION_USER_PRESENT);
             registerReceiver(screenState, filter, Context.RECEIVER_NOT_EXPORTED);
             screenReceiverRegistered = true;
-        } else if (!enabled) {
+        } else if (!armed) {
             unregisterScreenReceiver();
         }
+    }
+
+    private static boolean hasLiveInfo(AccessibilityServiceInfo info) {
+        int events = LIVE_EVENTS | AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED;
+        return info != null && (info.eventTypes & events) == events && (info.flags & LIVE_FLAG) != 0;
     }
 
     private void unregisterScreenReceiver() {
@@ -197,9 +318,11 @@ public final class ProbeService extends AccessibilityService {
 
     private void updatePause() {
         handler.removeCallbacks(pauseBoundary);
+        if (!blocker.isEnabled()) return;
         long now = SystemClock.elapsedRealtime();
         long delay = blocker.nextPauseChange(now);
         if (delay > 0) handler.postDelayed(pauseBoundary, delay);
+        else if (preferences().getLong(PAUSE_WALL, -1) >= 0) clearPause(preferences().edit()).commit();
         if (blocker.isPaused(now)) invalidateScan();
         else queueScan(SCAN_SETTLE_MS);
     }

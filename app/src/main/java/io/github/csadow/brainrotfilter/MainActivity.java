@@ -13,6 +13,7 @@ import android.widget.TextView;
 
 public final class MainActivity extends Activity {
     private TextView status;
+    private TextView blockingStatus;
     private Button youtube;
     private Button instagram;
     private Button blocking;
@@ -39,11 +40,14 @@ public final class MainActivity extends Activity {
         intro.setText("Brainrot Probe — viewer-blocking prototype\n\n"
                 + "Blocking starts off. If you turn it on, Brainrot Probe checks visible resource IDs "
                 + "in YouTube and Instagram and presses Back on confirmed Shorts and Reels viewers. "
-                + "It does not hide tabs or feed previews. Blocking and pause settings reset when "
-                + "the service stops. Nothing is saved or uploaded.");
+                + "It does not hide tabs or feed previews. Your opt-in and pause timing are saved "
+                + "on this device. Blocking requires Android Accessibility permission. "
+                + "No screen data is saved or uploaded.");
         body.addView(intro);
         button(body, "Open Accessibility settings", () ->
                 startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)));
+        blockingStatus = new TextView(this);
+        body.addView(blockingStatus);
         blocking = button(body, "Turn on viewer blocking", () -> {
             ProbeService.toggleBlocking();
             refreshControls();
@@ -103,7 +107,8 @@ public final class MainActivity extends Activity {
         instagram.setEnabled(enabled);
         boolean blockingEnabled = ProbeService.blockingEnabled();
         blocking.setEnabled(enabled);
-        String blockingLabel = blockingEnabled ? "Turn off viewer blocking" : "Turn on viewer blocking";
+        String blockingLabel = ProbeService.blockingOptedIn()
+                ? "Turn off viewer blocking" : "Turn on viewer blocking";
         if (!blockingLabel.contentEquals(blocking.getText())) blocking.setText(blockingLabel);
         pause.setEnabled(blockingEnabled);
         long seconds = (ProbeService.pauseRemaining() + 999) / 1_000;
@@ -111,5 +116,7 @@ public final class MainActivity extends Activity {
                 : (ProbeService.isPaused() ? "Resume now (" + seconds + "s left)"
                 : "Cancel pause request (starts in " + seconds + "s)");
         if (!label.contentEquals(pause.getText())) pause.setText(label);
+        String liveStatus = ProbeService.blockingStatus();
+        if (!liveStatus.contentEquals(blockingStatus.getText())) blockingStatus.setText(liveStatus);
     }
 }

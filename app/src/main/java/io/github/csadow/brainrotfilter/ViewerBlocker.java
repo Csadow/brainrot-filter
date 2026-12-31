@@ -9,7 +9,7 @@ final class ViewerBlocker {
     static final long SCAN_MAX_AGE_MS = 1_000;
     private static final long BACK_COOLDOWN_MS = 800;
     private static final long PAUSE_DELAY_MS = 30_000;
-    private static final long PAUSE_LENGTH_MS = 300_000;
+    private static final long PAUSE_TOTAL_MS = PAUSE_DELAY_MS + 300_000;
     private static final int MAX_LATCHES = 16;
     private final Map<Integer, Entry> attempted = new LinkedHashMap<>();
     private boolean enabled;
@@ -35,8 +35,14 @@ final class ViewerBlocker {
 
     boolean requestPause(long now) {
         if (!enabled || nextPauseChange(now) > 0) return false;
-        pauseStarts = now + PAUSE_DELAY_MS;
-        pauseEnds = pauseStarts + PAUSE_LENGTH_MS;
+        return restorePause(now, 0);
+    }
+
+    boolean restorePause(long now, long age) {
+        cancelPause();
+        if (!enabled || age < 0 || age >= PAUSE_TOTAL_MS) return false;
+        pauseStarts = now + PAUSE_DELAY_MS - age;
+        pauseEnds = now + PAUSE_TOTAL_MS - age;
         return true;
     }
 

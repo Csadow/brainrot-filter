@@ -4,11 +4,13 @@ An Android project to block YouTube Shorts and Instagram Reels inside the offici
 
 See the [development plan](docs/DEVELOPMENT.md) for milestones and release criteria.
 
-## Current build: viewer-blocking prototype (0.3)
+## Current build: viewer-blocking prototype (0.4)
 
 Blocking is off by default. When opted in, Brainrot Probe uses experimental resource-ID pairs from Galaxy A35 samples to recognize open Shorts and Reels viewers and attempt one Back per confirmed entry. Unknown, truncated, stale, or obscured windows are left alone. Tabs and feed previews are untouched. This is not the pilot release.
 
-Live checks use package, window and visible resource-ID signals, not node text, descriptions, or screenshots. The original timed diagnostic still reports IDs, parent relationships and bounds for the selected app and suspends blocking until the sample finishes or is cancelled. There are no network or storage permissions, and no results or settings are written to disk by the app.
+Version 0.4 requires a new explicit opt-in, including after upgrading from 0.3. Brainrot Probe saves that choice and pause timing in private on-device settings. When Android reconnects the service and the Accessibility permission is still granted, it restores the choice and any remaining pause. The pause uses elapsed time within a boot, including sleep, and the device clock to account for time across a reboot. A pause is discarded if the rebooted clock is earlier than the request. The app status distinguishes armed, off, paused, sampling, and not armed.
+
+Live checks use package, window and visible resource-ID signals, not node text, descriptions, or screenshots. The original timed diagnostic still reports IDs, parent relationships and bounds for the selected app and suspends blocking until the sample finishes or is cancelled. There are no network or storage permissions. Diagnostic results are held in memory only.
 
 ### Build and install
 
@@ -16,6 +18,7 @@ With JDK 17 and Android SDK Platform 33 / Build Tools 35.0.0 (with `ANDROID_HOME
 
 ```sh
 ./scripts/test-probe.sh
+./scripts/test-service.sh
 ./scripts/build-probe.sh
 adb install -r build/brainrot-probe-debug.apk
 ```
@@ -27,5 +30,6 @@ For builders using system build tools, `ANDROID_JAR` can supply the platform jar
 1. Install the APK on Android 13 or newer. Open **Brainrot Probe**, then enable its service in Accessibility settings. If Android restricts sideloaded accessibility services, review the permission before allowing it from Brainrot Probe’s App info menu. Disable the service when finished.
 2. With blocking off, confirm both viewers open normally. Return to Brainrot Probe and tap **Turn on viewer blocking**. Try both viewers from a tab, a feed entry, and a shared link. Expect one Back and a short toast when a match is acted on. Wait on the destination screen before reopening; check no second Back occurs without reopening. Note any playback before detection.
 3. Check that a regular YouTube video, Instagram post and inbox, the keyboard, and dialogs are not backed out of. Rapidly switch away from a viewer and check the new app is not backed out of either.
-4. Tap **Request 5-minute pause (30-second wait)**. Blocking should continue during the wait, allow viewers for five minutes, then resume. Repeat with the phone locked across expiry, and verify cancelling a request, resuming early, and disabling the service. Reconnecting the service starts with blocking off.
-5. To diagnose a miss, start a sample for YouTube or Instagram, switch within 12 seconds, leave the screen open until the timer elapses, then return to the probe. Copy the result before sampling again. `Row` and `Parent` show nesting (`-1` is the root); bounds are in screen pixels; `-` means no usable app-owned ID. Report viewer/control surface, Android/One UI and app versions, and whether the rule matched, not screenshots or account names. Clear the sample afterwards.
+4. Tap **Request 5-minute pause (30-second wait)**. Blocking should continue during the wait, allow viewers for five minutes, then resume. Check cancelling a request and resuming early. Repeat with the phone locked across expiry.
+5. Recreate the service or reboot and unlock the phone without changing its Accessibility setting. Confirm **Armed** returns for an explicit opt-in, a pending or active pause keeps its original timing, and explicit opt-out stays off. With the Accessibility service disabled in Android settings, the status must not show armed and neither app should be blocked.
+6. To diagnose a miss, start a sample for YouTube or Instagram, switch within 12 seconds, leave the screen open until the timer elapses, then return to the probe. Copy the result before sampling again. `Row` and `Parent` show nesting (`-1` is the root); bounds are in screen pixels; `-` means no usable app-owned ID. Report viewer/control surface, Android/One UI and app versions, and whether the rule matched, not screenshots or account names. Clear the sample afterwards.
