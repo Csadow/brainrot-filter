@@ -345,7 +345,7 @@ public final class ProbeService extends AccessibilityService {
         String target = owner == null ? null : owner.toString();
         int window = event.getWindowId();
         if (!ProbePolicy.supports(target) || window < 1) return;
-        if (!target.equals(targetPackage) || window != targetWindow) invalidateScan();
+        if (!target.equals(targetPackage) || window != targetWindow) resetScanEvidence();
         else if (type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) invalidateInFlightScan();
         targetPackage = target;
         targetWindow = window;
@@ -359,11 +359,17 @@ public final class ProbeService extends AccessibilityService {
     }
 
     private void invalidateScan() {
-        invalidateInFlightScan();
-        blocker.interrupted();
+        resetScanEvidence();
         handler.removeCallbacks(scan);
         scanDue = -1;
         scanAgain = false;
+    }
+
+    private void resetScanEvidence() {
+        // A queued callback captures only when it runs. Preserve its earliest deadline
+        // on retargeting, while discarding evidence and results tied to the old target.
+        invalidateInFlightScan();
+        blocker.interrupted();
         postBackUntil = -1;
     }
 
@@ -401,25 +407,28 @@ public final class ProbeService extends AccessibilityService {
         Runnable expire = () -> cancelled.set(true);
         handler.postDelayed(expire, ViewerBlocker.SCAN_MAX_AGE_MS);
         worker.execute(() -> {
-            ProbePolicy.Surface surface = null;
+            ProbePolicy.Result classification = null;
+            boolean lostForeground = false;
             try {
-                if (!cancelled.get() && isForegroundWindow(window)) {
+                if (!cancelled.get()) lostForeground = !isForegroundWindow(window);
+                if (!cancelled.get() && !lostForeground) {
                     clearCache(); // Don't classify nodes cached before the newest events.
                     AccessibilityNodeInfo root = cancelled.get() ? null : getRootInActiveWindow(0);
                     if (ownsRoot(root, target, window)) {
-                        surface = ProbePolicy.classify(target, wrap(root), NODE_BUDGET, cancelled);
+                        classification = ProbePolicy.classifyLive(target, wrap(root), NODE_BUDGET, cancelled);
                     }
                 }
             } catch (IllegalStateException | SecurityException unavailable) {
                 // A disappearing or inaccessible window is inconclusive.
             }
-            ProbePolicy.Surface result = surface;
+            ProbePolicy.Result result = classification;
+            boolean noForeground = lostForeground;
             handler.post(() -> {
                 handler.removeCallbacks(expire);
                 scanCancellation = null;
                 boolean again = scanAgain;
                 scanAgain = false;
-                if (!cancelled.get()) applyScan(target, window, token, started, result);
+                if (!cancelled.get()) applyScan(target, window, token, started, result, noForeground, cancelled);
                 if (again) queueScan(SCAN_SETTLE_MS);
                 scheduleRecheck();
             });
@@ -433,27 +442,44 @@ public final class ProbeService extends AccessibilityService {
         if (now + minimumDelay <= postBackUntil) queueScan(minimumDelay);
         long ordinary = blocker.ordinaryRecheckDelay(now, targetPackage, targetWindow, minimumDelay);
         if (ordinary >= 0) queueScan(ordinary);
+        long burst = blocker.burstRecheckDelay(now, targetPackage, targetWindow, minimumDelay);
+        if (burst >= 0) queueScan(burst);
     }
 
-    private void applyScan(String target, int window, long token, long started, ProbePolicy.Surface surface) {
+    private void applyScan(String target, int window, long token, long started,
+                           ProbePolicy.Result result, boolean lostForeground, AtomicBoolean cancelled) {
         long now = SystemClock.elapsedRealtime();
         if (!mayScan() || !ViewerBlocker.canUseScan(now, started, token, windowGeneration, true)) return;
+        if (lostForeground) {
+            blocker.interrupted();
+            return;
+        }
+        ProbePolicy.Surface surface = result == null ? null : result.surface();
         if (surface == null) return;
         try {
             // Back is global, not addressed to a package. Recheck current focus and ownership
             // after traversal, immediately before considering an action.
             AccessibilityNodeInfo current = getRootInActiveWindow(0);
-            boolean foreground = ownsRoot(current, target, window) && current.refresh()
-                    && ownsRoot(current, target, window) && isForegroundWindow(window);
+            boolean ownsCurrent = ownsRoot(current, target, window) && current.refresh()
+                    && ownsRoot(current, target, window);
+            boolean foreground = isForegroundWindow(window);
             now = SystemClock.elapsedRealtime();
-            if (!ViewerBlocker.canUseScan(now, started, token, windowGeneration, foreground)) return;
-            if (blocker.observe(now, target, window, surface)) {
+            if (!ViewerBlocker.canUseScan(now, started, token, windowGeneration, true)) return;
+            if (!foreground) blocker.interrupted();
+            if (!ownsCurrent || !foreground) return;
+            if (blocker.observe(now, target, window, surface, result.containerKey, () -> {
+                // The root can still belong to the same window after the viewer is gone.
+                if (!result.viewerStillVisible(target, cancelled)) return -1;
+                boolean stillForeground = isForegroundWindow(window);
+                if (!stillForeground) blocker.interrupted();
+                long verifiedAt = SystemClock.elapsedRealtime();
+                return mayScan() && ViewerBlocker.canUseScan(verifiedAt, started, token,
+                        windowGeneration, stillForeground) ? verifiedAt : -1;
+            })) {
                 if (performGlobalAction(GLOBAL_ACTION_BACK)) {
                     Toast.makeText(this, surface.viewer + " blocked", Toast.LENGTH_SHORT).show();
                 }
-                postBackUntil = now + POST_BACK_RECHECK_MS;
-            } else if (surface.isViewer() && blocker.retryAfterBack(now) > 0) {
-                queueScan(blocker.retryAfterBack(now));
+                postBackUntil = SystemClock.elapsedRealtime() + POST_BACK_RECHECK_MS;
             }
         } catch (IllegalStateException | SecurityException unavailable) {
             // Leave the current screen alone.
@@ -529,6 +555,9 @@ public final class ProbeService extends AccessibilityService {
             }
             public boolean visible() { return node.isVisibleToUser(); }
             public boolean refresh() { return node.refresh(); }
+            // Android node hashes are based on source and window, not the Java snapshot.
+            // A collision with the attempted source only suppresses this optional path.
+            public Integer sourceKey() { return node.hashCode(); }
             public int childCount() { return node.getChildCount(); }
             public ProbePolicy.Node childAt(int index) { return wrap(node.getChild(index, 0)); }
         };

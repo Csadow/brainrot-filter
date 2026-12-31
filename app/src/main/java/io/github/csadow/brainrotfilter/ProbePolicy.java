@@ -35,6 +35,7 @@ final class ProbePolicy {
         String id();
         boolean visible();
         default boolean refresh() { return true; }
+        default Integer sourceKey() { return null; }
         default String bounds() { return "-"; }
         int childCount();
         Node childAt(int index);
@@ -46,14 +47,25 @@ final class ProbePolicy {
         private final List<String> ids;
         private final List<String> rows;
         private final Surface surface;
+        private final Node container;
+        private final Node player;
+        final Integer containerKey;
 
         Result(boolean inspected, boolean truncated, List<String> ids, List<String> rows,
                Surface surface) {
+            this(inspected, truncated, ids, rows, surface, null, null, null);
+        }
+
+        Result(boolean inspected, boolean truncated, List<String> ids, List<String> rows,
+               Surface surface, Integer containerKey, Node container, Node player) {
             this.inspected = inspected;
             this.truncated = truncated;
             this.ids = Collections.unmodifiableList(new ArrayList<>(ids));
             this.rows = Collections.unmodifiableList(new ArrayList<>(rows));
             this.surface = surface;
+            this.containerKey = containerKey;
+            this.container = container;
+            this.player = player;
         }
 
         boolean inspected() { return inspected; }
@@ -61,6 +73,13 @@ final class ProbePolicy {
         List<String> ids() { return ids; }
         List<String> rows() { return rows; }
         String viewer() { return surface == null ? "" : surface.viewer; }
+        Surface surface() { return surface; }
+        boolean viewerStillVisible(String target, AtomicBoolean cancelled) {
+            Rule rule = YOUTUBE.equals(target) ? SHORTS : REELS;
+            return container != null && player != null
+                    && confirm(container, target, rule.first, cancelled)
+                    && confirm(player, target, rule.second, cancelled);
+        }
     }
 
     private static final class Frame {
@@ -98,7 +117,11 @@ final class ProbePolicy {
     // Live checks do not collect diagnostic IDs, bounds, or rows. An unavailable tree or
     // a partial viewer can never trigger Back, but a viewer hint invalidates departure evidence.
     static Surface classify(String target, Node root, int budget, AtomicBoolean cancelled) {
-        return inspect(target, root, budget, cancelled, false).surface;
+        return classifyLive(target, root, budget, cancelled).surface();
+    }
+
+    static Result classifyLive(String target, Node root, int budget, AtomicBoolean cancelled) {
+        return inspect(target, root, budget, cancelled, false);
     }
 
     private static Result inspect(String target, Node root, int budget, AtomicBoolean cancelled,
@@ -111,6 +134,7 @@ final class ProbePolicy {
         Rule rule = YOUTUBE.equals(target) ? SHORTS : REELS;
         Node first = null;
         Node second = null;
+        boolean duplicateContainer = false;
         TreeSet<String> ids = new TreeSet<>();
         List<String> rows = new ArrayList<>();
         Deque<Frame> stack = new ArrayDeque<>();
@@ -122,7 +146,10 @@ final class ProbePolicy {
             }
             if (current != null && target.equals(current.owner()) && current.visible()) {
                 String id = current.id();
-                if (rule.first.equals(id)) first = current;
+                if (rule.first.equals(id)) {
+                    duplicateContainer |= first != null;
+                    first = current;
+                }
                 if (rule.second.equals(id)) second = current;
                 int row = -1;
                 if (diagnostic) {
@@ -153,7 +180,10 @@ final class ProbePolicy {
                 if (matched) surface = rule.surface;
                 else if (first != null || second != null) surface = Surface.PARTIAL_VIEWER;
                 else if (!truncated) surface = Surface.ORDINARY;
-                return new Result(true, truncated, new ArrayList<>(ids), rows, surface);
+                boolean liveViewer = matched && !diagnostic;
+                Integer key = liveViewer && !duplicateContainer ? first.sourceKey() : null;
+                return new Result(true, truncated, new ArrayList<>(ids), rows, surface, key,
+                        liveViewer ? first : null, liveViewer ? second : null);
             }
             Frame parent = stack.peek();
             if (cancelled.get()) break;

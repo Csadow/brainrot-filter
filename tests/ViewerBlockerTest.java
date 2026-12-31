@@ -29,6 +29,7 @@ public final class ViewerBlockerTest {
         expect(false, blocker.observe(8_000, YT, 9, SHORTS), "dialog/window round trip cannot rearm viewer");
         reentersSameWindowDespiteInconclusiveReads();
         cannotCombineOrdinaryEvidenceAcrossHardInterruptionsOrLongGaps();
+        rapidReentryRequiresDistinguishingEvidence();
         verifyPause();
         expect(true, ViewerBlocker.canUseScan(1_000, 0, 2, 2, true), "fresh matching window");
         expect(false, ViewerBlocker.canUseScan(1_001, 0, 2, 2, true), "expired scan");
@@ -66,6 +67,26 @@ public final class ViewerBlockerTest {
         blocker.interrupted();
         blocker.observe(4_600, YT, 7, ProbePolicy.Surface.ORDINARY);
         expect(false, blocker.observe(4_700, YT, 7, SHORTS), "hard interruption drops departure evidence");
+    }
+
+    private static void rapidReentryRequiresDistinguishingEvidence() {
+        ViewerBlocker blocker = new ViewerBlocker();
+        blocker.setEnabled(true);
+        expect(true, blocker.observe(0, YT, 7, SHORTS, 1, () -> 0), "first source attempted");
+        expect(false, blocker.observe(850, YT, 7, SHORTS, 2, () -> 850), "new source without departure");
+        blocker.observe(1_000, YT, 7, ProbePolicy.Surface.ORDINARY);
+        expect(false, blocker.observe(1_250, YT, 7, SHORTS, 1, () -> 1_250), "same source after brief non-match");
+        expect(false, blocker.observe(1_500, YT, 7, SHORTS, 1, () -> 1_500), "same source remains latched");
+        blocker.observe(2_000, YT, 7, ProbePolicy.Surface.ORDINARY);
+        expect(false, blocker.observe(2_250, YT, 7, SHORTS, 2, () -> 2_250), "new source starts confirmation");
+        blocker.observe(2_500, YT, 7, ProbePolicy.Surface.PARTIAL_VIEWER);
+        expect(false, blocker.observe(2_750, YT, 7, SHORTS, 2, () -> 2_750), "partial viewer cancels confirmation");
+        blocker.observe(3_000, YT, 7, ProbePolicy.Surface.ORDINARY);
+        blocker.observe(3_250, YT, 7, SHORTS, 2, () -> 3_250);
+        blocker.observe(4_000, YT, 7, null);
+        expect(true, blocker.burstRecheckDelay(4_250, YT, 7, 250) == 250, "retry within original budget");
+        expect(true, blocker.burstRecheckDelay(4_500, YT, 7, 250) == -1, "retry budget cannot extend");
+        expect(false, blocker.observe(4_501, YT, 7, SHORTS, 2, () -> 4_501), "expired burst cannot Back");
     }
 
     private static void verifyPause() {
